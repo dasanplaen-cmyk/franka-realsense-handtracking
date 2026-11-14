@@ -1,531 +1,543 @@
 """
-Interpret gestures from the user, and convert waypoints into robot motion.
+Teleoperate the robot with the hand: gestures and hand position -> twist commands.
 
-This node interprets four gestures from a human user: thumbs up, thumbs down,
-closed fist, and open palm. These gestures are used to control whether or not
-the robot tracks the position of the users hand and to control the gripper.
-Waypoints received are transformed into the robot base link's frame. Two
-PD loops, one for position and one for orientation, are used to control the robot.
+The node turns the position of the tracked hand into velocity (twist) commands for
+the Cartesian impedance controller, and the gestures into teleoperation states and
+gripper actions. No inverse kinematics is involved: the controller integrates the
+twist into the pose its virtual spring is attached to.
+
+Gestures (each one has to be held for `gesture_hold_time`, 1 s by default)
+  + Thumb_Up     Arm the teleoperation and hold ("clutch"): while the thumb is up
+                 the robot does not move, so the hand can be repositioned. When the
+                 thumb is lowered the robot starts following the hand from where
+                 both are (relative motion, the robot never jumps).
+  + Thumb_Down   Stop following until the next Thumb_Up.
+  + Closed_Fist  Close the gripper.
+  + Open_Palm    Open the gripper.
 
 SUBSCRIBERS:
-  + /waypoint (PoseStamped) - The 3D location of the hand's pose.
-  + /right_gesture (String) - The gesture that the right hand is making.
+  + /hand_pose (PoseStamped) - Filtered 3D position of the hand in the camera frame.
+  + /right_gesture (String) - Gesture of the tracked hand.
+  + <controller>/reference_pose (PoseStamped) - Pose the controller is pulling the
+    end effector to. Used as feedback (TF is used if it is not available).
 PUBLISHERS:
-  + /text_marker (Marker) - The text marker that is published to the RViz.
-SERVICE CLIENTS:
-  + /robot_waypoints (PlanPath) - The service that plans and executes the robot's
-    motion.
+  + <controller>/cmd_twist (TwistStamped) - Velocity command, in the robot base frame.
+  + /teleop_state (String) - DISARMED, CLUTCH, TRACKING or HOLD.
+  + /teleop_status (hand_interfaces/TeleopStatus) - State, motion, gesture being
+    held and its progress, gripper. handcv draws it on /cv_image.
+  + <gripper>/joint_states (JointState) - Only with `gripper_mode: fake`.
+  + <gripper_command_topic> (Float64MultiArray) - Only with `gripper_mode: topic`,
+    e.g. a ros2_control effort controller of the fingers in Gazebo.
 ACTION CLIENTS:
-  + /fr3_gripper/homing (Homing) - The action server that homes the gripper.
-  + /fr3_gripper/grasp (Grasp) - The action server that controls the gripper.
+  + <gripper>/grasp (franka_msgs/Grasp), <gripper>/move (franka_msgs/Move) - Only
+    with `gripper_mode: franka`.
 
+See config/teleop.yaml for the parameters.
 """
-from geometry_msgs.msg import Pose, PoseStamped, Point, Quaternion
+import time
 
-from visualization_msgs.msg import Marker
+from geometry_msgs.msg import PoseStamped, TwistStamped
 
-from std_srvs.srv import Empty
-from std_msgs.msg import String
-
-from tf2_ros.buffer import Buffer
-from tf2_ros.transform_listener import TransformListener
-from tf2_geometry_msgs import PoseStamped
-import tf2_ros
-from tf_transformations import quaternion_from_euler, euler_from_quaternion
-
-from franka_msgs.action import Homing, Grasp
-
-import rclpy
-from rclpy.node import Node
-from rclpy.action import ActionClient
-from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-
-from moveit_msgs.srv import GetPositionIK
-from moveit_msgs.msg import PositionIKRequest, RobotState
-from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
-from sensor_msgs.msg import JointState
-
+from hand_interfaces.msg import TeleopStatus
 
 import numpy as np
 
+import rclpy
+from rclpy.action import ActionClient
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
+
+from sensor_msgs.msg import JointState
+
+from std_msgs.msg import Float64MultiArray, String
+
+from tf2_ros import TransformException
+from tf2_ros.buffer import Buffer
+from tf2_ros.transform_listener import TransformListener
+
+from .teleop_math import (
+    compute_linear_twist,
+    GestureHold,
+    HandToRobotMapper,
+    parse_axis_map,
+    VelocityEstimator,
+)
+
+try:
+    from franka_msgs.action import Grasp, Move
+except ImportError:  # pure simulation without franka_ros2
+    Grasp = None
+    Move = None
+
+DISARMED = 'DISARMED'   # not following; waiting for Thumb_Up
+CLUTCH = 'CLUTCH'       # armed, thumb is up: the robot holds still
+TRACKING = 'TRACKING'   # the robot follows the hand
+HOLD = 'HOLD'           # armed but the hand is not visible: the robot holds still
+
+
 class CvFrankaBridge(Node):
+    """Hand tracking -> twist commands and gripper actions."""
 
     def __init__(self):
         super().__init__('cv_franka_bridge')
 
-        # get parameters
-        self.x_limits = [-0.6, 0.6]
-        self.y_limits = [-0.7, 0.7]
-        self.z_limits = [-0.7, 0.7]
-        self.armed = False  # “Thumb_Up” activó el control (latched)
-        
-        # create callback groups
-        self.waypoint_callback_group = MutuallyExclusiveCallbackGroup()
-        self.gesture_callback_group = MutuallyExclusiveCallbackGroup()
+        # ---------------------------------------------------------------- parameters
+        self.declare_parameter('hand_pose_topic', 'hand_pose')
+        self.declare_parameter('gesture_topic', 'right_gesture')
+        self.declare_parameter(
+            'twist_topic', '/cartesian_impedance_twist_controller/cmd_twist')
+        self.declare_parameter(
+            'reference_pose_topic', '/cartesian_impedance_twist_controller/reference_pose')
+        self.declare_parameter('base_frame', 'fr3_link0')
+        self.declare_parameter('ee_frame', 'fr3_hand_tcp')
+        self.declare_parameter('use_tf_feedback', True)
+        self.declare_parameter('rate', 100.0)
 
-        # create subscribers
-        self.waypoint_subscriber = self.create_subscription(PoseStamped, 'waypoint', self.waypoint_callback, 10, callback_group=self.waypoint_callback_group)
-        self.right_gesture_subscriber = self.create_subscription(String, 'right_gesture', self.right_gesture_callback, 10, callback_group=self.gesture_callback_group)
-        self.create_subscription(JointState, "/joint_states", self._joint_state_cb, 50)
-        
-        # create publishers
-        self.traj_pub = self.create_publisher(JointTrajectory, "/fr3_arm_controller/joint_trajectory", 10)
-        self.gripper_joint_pub = self.create_publisher(JointState, "/fr3_gripper/joint_states", 10)
-        self.gripper_joint_names = ["fr3_finger_joint1", "fr3_finger_joint2"]
+        # Mapping of the hand motion (camera optical frame) to the robot base frame.
+        self.declare_parameter('hand_to_base_axes', ['z', '-x', '-y'])
+        self.declare_parameter('position_scale', [1.0, 1.0, 1.0])
+        self.declare_parameter('workspace_min', [0.25, -0.45, 0.08])
+        self.declare_parameter('workspace_max', [0.70, 0.45, 0.80])
+        self.declare_parameter('max_target_offset', 0.6)
 
-        # create clients
-        self.ik_client = self.create_client(GetPositionIK, '/compute_ik')
-        self.ik_client.wait_for_service(timeout_sec=0.1)
+        # Twist generation.
+        self.declare_parameter('kp', 4.0)
+        self.declare_parameter('feedforward_gain', 0.8)
+        self.declare_parameter('velocity_filter_cutoff', 4.0)
+        self.declare_parameter('max_extrapolation', 0.05)
+        self.declare_parameter('deadband', 0.003)
+        self.declare_parameter('velocity_deadband', 0.01)
+        self.declare_parameter('max_linear_speed', 0.25)
 
-        self._ik_pending = False
-        self._last_valid_arm_q: list[float] | None = None
+        # Robustness.
+        self.declare_parameter('hand_timeout', 0.3)
+        self.declare_parameter('reference_timeout', 0.5)
+        self.declare_parameter('max_hand_jump', 0.15)
+        self.declare_parameter('resume_after_loss', True)
+        # A gesture triggers its action after being held this long (percentage on
+        # /cv_image); misclassified frames shorter than gesture_grace_time are ignored.
+        self.declare_parameter('gesture_hold_time', 1.0)       # [s]
+        self.declare_parameter('gesture_grace_time', 0.2)      # [s]
+        # Lowering the thumb (CLUTCH -> TRACKING) only needs this long.
+        self.declare_parameter('release_hold_time', 0.3)       # [s]
+        self.declare_parameter('moving_speed_threshold', 0.005)  # [m/s]
+        self.declare_parameter('status_rate', 30.0)            # [Hz] /teleop_status
 
-        # create timer
-        self.timer = self.create_timer(0.05, self.timer_callback)
+        # Gripper.
+        self.declare_parameter('gripper_mode', 'franka')   # franka | fake | topic | none
+        self.declare_parameter('gripper_command_topic', '/gripper_effort_controller/commands')
+        self.declare_parameter('gripper_open_command', [5.0, 5.0])
+        self.declare_parameter('gripper_close_command', [-10.0, -10.0])
+        self.declare_parameter('gripper_namespace', 'fr3_gripper')
+        self.declare_parameter('gripper_joint_names', ['fr3_finger_joint1', 'fr3_finger_joint2'])
+        self.declare_parameter('gripper_open_width', 0.08)
+        self.declare_parameter('gripper_open_speed', 0.1)
+        self.declare_parameter('grasp_width', 0.03)
+        self.declare_parameter('grasp_speed', 0.1)
+        self.declare_parameter('grasp_force', 20.0)
+        self.declare_parameter('grasp_epsilon_inner', 0.03)
+        self.declare_parameter('grasp_epsilon_outer', 0.05)
 
-        self.tracking = False
-        self.hand_origin_ps: PoseStamped | None = None
-        self.ee_origin: Pose | None = None
-        self.initialize = None
+        value = self._value
+        self.base_frame = str(value('base_frame'))
+        self.ee_frame = str(value('ee_frame'))
+        self.use_tf_feedback = bool(value('use_tf_feedback'))
+        self.kp = float(value('kp'))
+        self.feedforward_gain = float(value('feedforward_gain'))
+        self.max_extrapolation = float(value('max_extrapolation'))
+        self.deadband = float(value('deadband'))
+        self.velocity_deadband = float(value('velocity_deadband'))
+        self.max_linear_speed = float(value('max_linear_speed'))
+        self.hand_timeout = float(value('hand_timeout'))
+        self.reference_timeout = float(value('reference_timeout'))
+        self.max_hand_jump = float(value('max_hand_jump'))
+        self.resume_after_loss = bool(value('resume_after_loss'))
+        rate = float(value('rate'))
+        if rate <= 0.0:
+            raise ValueError('rate must be positive')
 
-        # waypoint guardado como PoseStamped (para poder transformarlo bien)
-        self.current_waypoint_ps: PoseStamped | None = None
+        self.mapper = HandToRobotMapper(
+            parse_axis_map(list(value('hand_to_base_axes'))),
+            self._vector3('position_scale'),
+            self._vector3('workspace_min'),
+            self._vector3('workspace_max'),
+            float(value('max_target_offset')))
+        self.velocity_estimator = VelocityEstimator(float(value('velocity_filter_cutoff')))
+        self.gesture_hold = GestureHold(
+            float(value('gesture_hold_time')), float(value('gesture_grace_time')))
+        self.release_hold_time = float(value('release_hold_time'))
+        self.moving_speed_threshold = float(value('moving_speed_threshold'))
 
-        # --- Gripper gesture debounce ---
-        self.gripper_stable_frames = 1
+        # -------------------------------------------------------------------- state
+        self.state = DISARMED
+        self.hand_position = None          # newest hand position, camera frame [m]
+        self.hand_received = None          # monotonic time it was received [s]
+        self.reference_position = None     # controller reference, base frame [m]
+        self.reference_received = None
+        self.needs_anchor = True
+        self.zero_twists_to_send = 0
+        self.last_thumb_up = None          # monotonic time a thumb up was last seen
+        self.commanded_speed = 0.0         # norm of the last twist command [m/s]
+        self.last_status = 0.0
 
-        self._g_stable_count = 0
-        self._g_last = None
+        # --------------------------------------------------------------- interfaces
+        self.create_subscription(
+            PoseStamped, str(value('hand_pose_topic')), self.hand_pose_callback, 10)
+        self.create_subscription(
+            String, str(value('gesture_topic')), self.gesture_callback, 10)
+        self.create_subscription(
+            PoseStamped, str(value('reference_pose_topic')), self.reference_pose_callback, 10)
 
-        # --- PID para suavizar (por eje) ---
-        self.pid_kp = float(12.0)
-        self.pid_ki = float(0.05)
-        self.pid_kd = float(0.0001)
+        self.twist_pub = self.create_publisher(TwistStamped, str(value('twist_topic')), 1)
+        latched = QoSProfile(
+            depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.state_pub = self.create_publisher(String, 'teleop_state', latched)
+        self.state_pub.publish(String(data=self.state))
+        self.status_pub = self.create_publisher(TeleopStatus, 'teleop_status', 10)
+        status_rate = float(value('status_rate'))
+        self.status_period = 1.0 / status_rate if status_rate > 0.0 else 0.0
 
-        # Kp = 10.0    Ki = 0.001   Kd = 0.0005
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
 
-       # límites de paso por ciclo (suavizado)
-        self.hand_scale = 0.003
+        self._setup_gripper()
+        self.timer = self.create_timer(1.0 / rate, self.control_step)
 
-        self.lower_distance_threshold = 4.0
-        self.upper_distance_threshold = 450.0
+        self.get_logger().info(
+            f"Teleoperation ready: twists on '{value('twist_topic')}'. "
+            'Show a thumb up to arm, lower it to start following, thumb down to stop.')
 
-        self.pid_i_limit = float(1.0)
-        self.pid_step_limit = float(self.hand_scale)
+    # ---------------------------------------------------------------------- utils
+    def _value(self, name):
+        return self.get_parameter(name).value
 
-        # estados PID por eje
-        self._i = np.zeros(3, dtype=float)     # integral [x,y,z]
-        self._prev_e = np.zeros(3, dtype=float)
-        self._prev_t = self.get_clock().now()
+    def _vector3(self, name):
+        values = [float(v) for v in self._value(name)]
+        if len(values) != 3:
+            raise ValueError(f"parameter '{name}' needs exactly 3 values")
+        return np.array(values)
 
-        # create action clients
-        self.gripper_homing_client = ActionClient(
-                self, Homing, 'franka_gripper/homing')
-        self.gripper_grasping_client = ActionClient(
-                self, Grasp, 'franka_gripper/grasp')
+    def _set_state(self, state, reason=''):
+        if state == self.state:
+            return
+        self.get_logger().info(
+            f'{self.state} -> {state}' + (f' ({reason})' if reason else ''))
+        self.state = state
+        self.state_pub.publish(String(data=state))
+        if state != TRACKING:
+            # Leave the controller with an explicit stop command.
+            self.zero_twists_to_send = 20
+            self.mapper.release()
+            self.needs_anchor = True
 
-        self.gripper_grasping_client.wait_for_server(timeout_sec=1.0)
-        # with a fake gripper, the homing server will not be created
-        if not self.gripper_homing_client.wait_for_server(
-                timeout_sec=1):
-            self.gripper_ready = False
-            self.gripper_homed = True
+    # ------------------------------------------------------------------ callbacks
+    def hand_pose_callback(self, msg):
+        """Store the newest hand position and update the velocity estimate."""
+        position = np.array(
+            [msg.pose.position.x, msg.pose.position.y, msg.pose.position.z], dtype=float)
+        if not np.all(np.isfinite(position)):
+            return
+        now = time.monotonic()
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
+        if stamp <= 0.0:
+            stamp = now
 
-        # create tf buffer and listener
-        self.buffer = Buffer()
-        self.listener = TransformListener(self.buffer, self)
+        stale = self.hand_received is None or now - self.hand_received > self.hand_timeout
+        jumped = (self.hand_position is not None
+                  and np.linalg.norm(position - self.hand_position) > self.max_hand_jump)
+        if stale or jumped:
+            # Start over from here instead of chasing a discontinuity.
+            self.velocity_estimator.reset()
+            self.needs_anchor = True
+        self.velocity_estimator.update(position, stamp)
+        self.hand_position = position
+        self.hand_received = now
 
-        # create class variables
-        self.gripper_ready = True
-        self.gripper_status = "Open"
-        self.gripper_homed = False
-        self.gripper_force_control = False
-        self.gripper_force = 0.001
-        self.max_gripper_force = 10.0
-        self.traj_time_from_start = 0.10
-        self.arm_joint_names = [
-            "fr3_joint1", "fr3_joint2", "fr3_joint3",
-            "fr3_joint4", "fr3_joint5", "fr3_joint6", "fr3_joint7"
-        ]
+    def reference_pose_callback(self, msg):
+        """Store the reference pose published by the controller."""
+        if msg.header.frame_id and msg.header.frame_id != self.base_frame:
+            self.get_logger().warn(
+                f"The reference pose is in frame '{msg.header.frame_id}' but base_frame is "
+                f"'{self.base_frame}'", throttle_duration_sec=5.0)
+        self.reference_position = np.array(
+            [msg.pose.position.x, msg.pose.position.y, msg.pose.position.z], dtype=float)
+        self.reference_received = time.monotonic()
 
-        self.current_waypoint = None
-        self.previous_waypoint = None
-        self.offset = None
-        self.initial_ee_pose = self.get_ee_pose()
-        self.desired_ee_pose = self.initial_ee_pose
-        self.waypoints = []
-        self.prev_gesture = None
-        self.start_time = self.get_clock().now()
+    def _thumb_released(self, now):
+        """Return True when no thumb up was seen for release_hold_time."""
+        return self.last_thumb_up is None or now - self.last_thumb_up >= self.release_hold_time
 
-    def publish_gripper_width(self, width: float):
-        """
-        Publica apertura de garra como JointState en /fr3_gripper/joint_states.
+    def _pending_action(self, gesture):
+        """Return the action the held gesture triggers in the current state ('' for none)."""
+        following = self.state in (TRACKING, HOLD)
+        if gesture == 'Thumb_Up' and self.state != CLUTCH:
+            return 'ARM / CLUTCH'
+        if gesture == 'Thumb_Down' and self.state != DISARMED:
+            return 'STOP'
+        if gesture == 'Closed_Fist' and following and self.gripper_open is not False:
+            return 'CLOSE GRIPPER'
+        if gesture == 'Open_Palm' and following and self.gripper_open is not True:
+            return 'OPEN GRIPPER'
+        return ''
 
-        width = apertura total entre dedos.
-        Cada dedo recibe la mitad.
-        """
-        half_width = float(width)
+    def gesture_callback(self, msg):
+        """Run the teleoperation state machine on gestures held long enough."""
+        now = time.monotonic()
+        if msg.data == 'Thumb_Up':
+            self.last_thumb_up = now
+        # Only gestures that would do something start a timer of their own.
+        triggered = self.gesture_hold.update(msg.data, now)
+        if triggered is not None and not self._pending_action(triggered):
+            triggered = None
 
-        msg = JointState()
+        if triggered == 'Thumb_Down':
+            self._set_state(DISARMED, 'thumb down')
+        elif triggered == 'Thumb_Up':
+            self._set_state(CLUTCH, 'thumb up')
+        elif triggered == 'Closed_Fist':
+            self.command_gripper(False)
+        elif triggered == 'Open_Palm':
+            self.command_gripper(True)
+        elif self.state == CLUTCH and self._thumb_released(now):
+            # Lowering the thumb starts the motion.
+            if self._hand_is_fresh():
+                self.needs_anchor = True
+                self._set_state(TRACKING, 'thumb lowered')
+            else:
+                self._set_state(HOLD, 'hand not visible')
+        self.publish_status(force=True)
+
+    def publish_status(self, force=False):
+        """Publish /teleop_status (rate limited unless force)."""
+        now = time.monotonic()
+        if not force and now - self.last_status < self.status_period:
+            return
+        self.last_status = now
+        msg = TeleopStatus()
         msg.header.stamp = self.get_clock().now().to_msg()
-        msg.name = list(self.gripper_joint_names)
-        msg.position = [half_width, half_width]
-        msg.velocity = [0.2, 0.2]
-        msg.effort = []
+        msg.state = self.state
+        msg.speed = float(self.commanded_speed)
+        msg.moving = bool(self.state == TRACKING
+                          and self.commanded_speed > self.moving_speed_threshold)
+        gesture = self.gesture_hold.gesture or 'None'
+        msg.gesture = gesture
+        msg.action = self._pending_action(gesture)
+        if msg.action:
+            msg.progress = float(self.gesture_hold.progress(now))
+        elif self.state == CLUTCH and self.last_thumb_up is not None:
+            # Lowering the thumb: show how long until the robot starts following.
+            msg.action = 'FOLLOW HAND'
+            msg.progress = float(min((now - self.last_thumb_up) / max(
+                self.release_hold_time, 1e-6), 1.0)) if gesture != 'Thumb_Up' else 0.0
+        msg.gripper = {True: 'OPEN', False: 'CLOSED'}.get(self.gripper_open, 'UNKNOWN')
+        self.status_pub.publish(msg)
 
-        self.gripper_joint_pub.publish(msg)
+    # --------------------------------------------------------------- control loop
+    def _hand_is_fresh(self):
+        return (self.hand_received is not None
+                and time.monotonic() - self.hand_received <= self.hand_timeout)
 
-
-    def get_transform(self, target_frame, source_frame):
-        """Get the transform between two frames."""
+    def _feedback_position(self):
+        """Position the controller is currently steering to (base frame), or None."""
+        if (self.reference_received is not None
+                and time.monotonic() - self.reference_received <= self.reference_timeout):
+            return self.reference_position
+        if not self.use_tf_feedback:
+            return None
         try:
-            trans = self.buffer.lookup_transform(target_frame, source_frame, rclpy.time.Time())
-            translation = trans.transform.translation
-            rotation = trans.transform.rotation
-            return translation, rotation
-        except Exception as e:
-            self.get_logger().warn(f"TF error {target_frame}<-{source_frame}: {e}")
+            transform = self.tf_buffer.lookup_transform(
+                self.base_frame, self.ee_frame, rclpy.time.Time())
+        except TransformException:
             return None
+        translation = transform.transform.translation
+        return np.array([translation.x, translation.y, translation.z], dtype=float)
 
-    def get_ee_pose(self):
-        out = self.get_transform("fr3_link0", "fr3_hand_tcp")
-        if out is None:
-            return None
-        ee_home_pos, ee_home_rot = out
-        ee_pose = Pose()
-        ee_pose.position.x = ee_home_pos.x
-        ee_pose.position.y = ee_home_pos.y
-        ee_pose.position.z = ee_home_pos.z
-        ee_pose.orientation.x = ee_home_rot.x
-        ee_pose.orientation.y = ee_home_rot.y
-        ee_pose.orientation.z = ee_home_rot.z
-        ee_pose.orientation.w = ee_home_rot.w
-        return ee_pose
+    def _publish_twist(self, linear):
+        self.commanded_speed = float(np.linalg.norm(linear))
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.base_frame
+        msg.twist.linear.x = float(linear[0])
+        msg.twist.linear.y = float(linear[1])
+        msg.twist.linear.z = float(linear[2])
+        self.twist_pub.publish(msg)
 
-    def waypoint_callback(self, msg):
+    def control_step(self):
+        """Periodic step: publish the twist that takes the robot to the hand target."""
+        self.publish_status()
+        hand_fresh = self._hand_is_fresh()
+        if self.state == TRACKING and not hand_fresh:
+            self._set_state(HOLD, 'hand lost')
+        elif self.state == HOLD and hand_fresh and self.resume_after_loss:
+            if self._thumb_released(time.monotonic()):
+                self.needs_anchor = True
+                self._set_state(TRACKING, 'hand visible again')
 
-        if self.current_waypoint_ps is None:
-            self.current_waypoint_ps = msg
+        if self.state != TRACKING:
+            if self.state != DISARMED or self.zero_twists_to_send > 0:
+                self._publish_twist(np.zeros(3))
+                self.zero_twists_to_send = max(self.zero_twists_to_send - 1, 0)
             return
 
-        # distancia XYZ (en las unidades del waypoint; en tu caso parece mm)
-        dx = msg.pose.position.x - self.current_waypoint_ps.pose.position.x
-        dy = msg.pose.position.y - self.current_waypoint_ps.pose.position.y
-        dz = msg.pose.position.z - self.current_waypoint_ps.pose.position.z
-        distance = float(np.linalg.norm([dx, dy]))
+        reference = self._feedback_position()
+        if reference is None:
+            self.get_logger().warn(
+                'No feedback from the controller (reference pose / TF): is it active?',
+                throttle_duration_sec=2.0)
+            self.needs_anchor = True
+            self._publish_twist(np.zeros(3))
+            return
 
-        # filtra jitter muy pequeño y saltos enormes
-        if distance < self.lower_distance_threshold or distance > self.upper_distance_threshold:
-           # self.get_logger().info(f"Descarto waypoint por salto: d={round(dx, 3), round(dy, 3), round(dz, 3)}, distance: {round(distance, 3)}")
-           return
+        # Predict the hand a few milliseconds ahead: the camera delivers 30 samples
+        # per second but this loop runs faster.
+        velocity = self.velocity_estimator.velocity
+        age = min(max(time.monotonic() - self.hand_received, 0.0), self.max_extrapolation)
+        hand_now = self.hand_position + velocity * age
 
-        self.current_waypoint_ps = msg
+        if self.needs_anchor or not self.mapper.anchored:
+            # From this moment on the robot reproduces the motion of the hand.
+            self.mapper.anchor(hand_now, reference)
+            self.needs_anchor = False
 
-    def _waypoint_in_base(self) -> PoseStamped | None:
-        """Devuelve el waypoint transformado a fr3_link0 si es posible."""
-        if self.current_waypoint_ps is None:
-            return None
+        target = self.mapper.target(hand_now)
+        linear = compute_linear_twist(
+            target, self.mapper.map_vector(velocity), reference, self.kp, self.feedforward_gain,
+            self.deadband, self.velocity_deadband, self.max_linear_speed)
+        self._publish_twist(linear)
 
-        ps = self.current_waypoint_ps
+    # -------------------------------------------------------------------- gripper
+    def _setup_gripper(self):
+        value = self._value
+        self.gripper_mode = str(value('gripper_mode')).lower()
+        namespace = str(value('gripper_namespace')).strip('/')
+        self.gripper_open = None      # last commanded state (None = unknown)
+        self.gripper_busy = False
+        self.gripper_pending = None
+        self.grasp_client = None
+        self.move_client = None
+        self.fake_gripper_pub = None
+        self.topic_gripper_pub = None
 
-        # si ya viene en base, perfecto
-        if ps.header.frame_id == "" or ps.header.frame_id == "fr3_link0":
-            out = PoseStamped()
-            out.header = ps.header
-            out.header.frame_id = "fr3_link0"
-            out.pose = ps.pose
-            return out
-
-        try:
-            # tf2_geometry_msgs PoseStamped soporta buffer.transform
-            return self.buffer.transform(ps, "fr3_link0", timeout=rclpy.duration.Duration(seconds=0.1))
-        except Exception as e:
-            self.get_logger().info(f"No puedo transformar waypoint a fr3_link0: {e}")
-            return None
-
-    def right_gesture_callback(self, msg: String):
-        g = msg.data
-
-        # --- Debounce de gesto para garra ---
-        if g == self._g_last:
-            self._g_stable_count += 1
-        else:
-            self._g_last = g
-            self._g_stable_count = 1
-
-        # STOP duro: Thumb_Down corta y DESARMA (no vuelve a moverse con otros gestos)
-        if g == "Thumb_Down":
-            self.armed = False
-            self.tracking = False
-            
-            self.initialize = None
-            self.hand_origin_ps = None
-            self.ee_origin = None
-            
-            # reset PID para que no haya tirón al rearmar
-            if hasattr(self, "_i"):
-                self._i[:] = 0.0
-                self._prev_e[:] = 0.0
-                self._prev_t = self.get_clock().now()
-
-            self.prev_gesture = g
-            return  # importante: no sigas procesando nada más en este callback
-
-        # Armado en borde de subida de Thumb_Up
-        if g == "Thumb_Up" and self.prev_gesture != "Thumb_Up":
-            self.armed = True
-            self.tracking = True
-
-            ee = self.get_ee_pose()
-            if ee is not None:
-                self.ee_origin = ee
-                self.desired_ee_pose = Pose()
-                self.desired_ee_pose.position = ee.position
-                self.desired_ee_pose.orientation = ee.orientation
-                self.hand_origin_ps = self._waypoint_in_base()
+        if self.gripper_mode == 'franka':
+            if Grasp is None:
+                self.get_logger().warn(
+                    'franka_msgs is not available: the gripper will not be commanded')
+                self.gripper_mode = 'none'
                 return
+            self.grasp_client = ActionClient(self, Grasp, f'{namespace}/grasp')
+            self.move_client = ActionClient(self, Move, f'{namespace}/move')
+        elif self.gripper_mode == 'fake':
+            # Animate the fingers in RViz when there is no real gripper.
+            self.fake_width = float(value('gripper_open_width'))
+            self.fake_target = self.fake_width
+            self.fake_gripper_pub = self.create_publisher(
+                JointState, f'{namespace}/joint_states', 10)
+            self.create_timer(0.05, self._publish_fake_gripper)
+        elif self.gripper_mode == 'topic':
+            self.topic_gripper_pub = self.create_publisher(
+                Float64MultiArray, str(value('gripper_command_topic')), 10)
+        elif self.gripper_mode != 'none':
+            raise ValueError("gripper_mode must be 'franka', 'fake', 'topic' or 'none'")
 
-            # reset PID al rearmar
-            if hasattr(self, "_i"):
-                self._i[:] = 0.0
-                self._prev_e[:] = 0.0
-                self._prev_t = self.get_clock().now()
+    def command_gripper(self, open_gripper):
+        """Open (True) or close (False) the gripper; repeated commands are ignored."""
+        if self.gripper_open is not None and self.gripper_open == open_gripper:
+            return
+        if self.gripper_mode == 'none':
+            return
+        if self.gripper_mode == 'topic':
+            self.gripper_open = open_gripper
+            name = 'gripper_open_command' if open_gripper else 'gripper_close_command'
+            values = [float(v) for v in self._value(name)]
+            self.topic_gripper_pub.publish(Float64MultiArray(data=values))
+            self.get_logger().info('Gripper: ' + ('open' if open_gripper else 'close'))
+            return
+        if self.gripper_mode == 'fake':
+            self.gripper_open = open_gripper
+            self.fake_target = float(self._value('gripper_open_width')) if open_gripper else 0.0
+            self.get_logger().info('Gripper: ' + ('open' if open_gripper else 'close'))
+            return
+        if self.gripper_busy:
+            # The gripper executes one action at a time: remember the newest request.
+            self.gripper_pending = open_gripper
+            return
+        self._send_gripper_goal(open_gripper)
 
+    def _send_gripper_goal(self, open_gripper):
+        value = self._value
+        if open_gripper:
+            client = self.move_client
+            goal = Move.Goal()
+            goal.width = float(value('gripper_open_width'))
+            goal.speed = float(value('gripper_open_speed'))
+        else:
+            client = self.grasp_client
+            goal = Grasp.Goal()
+            goal.width = float(value('grasp_width'))
+            goal.speed = float(value('grasp_speed'))
+            goal.force = float(value('grasp_force'))
+            goal.epsilon.inner = float(value('grasp_epsilon_inner'))
+            goal.epsilon.outer = float(value('grasp_epsilon_outer'))
+        if not client.server_is_ready():
+            self.get_logger().warn(
+                'The gripper action server is not available', throttle_duration_sec=2.0)
+            return
+        self.gripper_open = open_gripper
+        self.gripper_busy = True
+        self.get_logger().info('Gripper: ' + ('open' if open_gripper else 'close'))
+        future = client.send_goal_async(goal)
+        future.add_done_callback(self._gripper_goal_response)
 
-        # Si está armado, sigue trackeando (aunque el gesto sea Closed_Fist/Open_Palm/None)
-        self.tracking = bool(self.armed)
-
-        stable_ok = self._g_stable_count >= self.gripper_stable_frames
-
-        if stable_ok and g == "Closed_Fist" and self.gripper_status != "Closed":
-            self.gripper_status = "Closed"
-            self.gripper_force_control = False
-            self.gripper_force = 0.01
-
-            self.publish_gripper_width(0.01)
-
-            grasp_goal = Grasp.Goal()
-            grasp_goal.width = 0.01
-            grasp_goal.speed = 0.1
-            grasp_goal.epsilon.inner = 0.05
-            grasp_goal.epsilon.outer = 0.05
-            grasp_goal.force = self.gripper_force
-
-            future = self.gripper_grasping_client.send_goal_async(
-                grasp_goal, feedback_callback=self.feedback_callback
-            )
-            future.add_done_callback(self.grasp_response_callback)
-            self._g_stable_count = 0  # resetea para que no repita
-
-        elif stable_ok and g == "Open_Palm" and self.gripper_status != "Open":
-            self.gripper_status = "Open"
-            self.gripper_force_control = False
-            self.gripper_force = 3.0
-
-            self.publish_gripper_width(0.06)
-
-            grasp_goal = Grasp.Goal()
-            grasp_goal.width = 0.075
-            grasp_goal.speed = 0.2
-            grasp_goal.epsilon.inner = 0.001
-            grasp_goal.epsilon.outer = 0.001
-            grasp_goal.force = self.gripper_force
-
-            future = self.gripper_grasping_client.send_goal_async(
-                grasp_goal, feedback_callback=self.feedback_callback
-            )
-            future.add_done_callback(self.grasp_response_callback)
-
-            self._g_stable_count = 0
-
-        self.prev_gesture = g
-
-    def grasp_response_callback(self, future):
-        """Callback for the grasp response."""
+    def _gripper_goal_response(self, future):
         try:
             goal_handle = future.result()
-            self.get_logger().info('Goal accepted :)')
-            self._get_result_future = goal_handle.get_result_async()
-            self._get_result_future.add_done_callback(self.get_result_callback)
-
-        except Exception: 
-            self.get_logger().info('Goal rejected :(')
+        except Exception as error:  # noqa: B902
+            self.get_logger().error(f'Gripper goal failed: {error}')
+            self._gripper_finished()
             return
-
-    def get_result_callback(self, future):
-        """Callback for the grasp result."""
-
-        result = future.result().result
-        self.get_logger().info(f'Result: {result}')
-        self.gripper_ready = True
-
-    def feedback_callback(self, feedback):
-        """Callback for the feedback from the gripper action server."""
-        self.get_logger().info(f"Feedback: {feedback}")
-
-    async def home_gripper(self):
-        """Home the gripper."""
-
-        await self.gripper_homing_client.send_goal_async(Homing.Goal(), feedback_callback=self.feedback_callback)
-        self.gripper_homed = True
-
-    def _joint_state_cb(self, msg: JointState) -> None:
-        name_to_pos = {n: p for n, p in zip(msg.name, msg.position)}
-        try:
-            self._last_valid_arm_q = [float(name_to_pos[j]) for j in self.arm_joint_names]
-        except Exception:
-            pass
-
-    def _send_ik_request(self, target_pose: PoseStamped) -> None:
-        if self._ik_pending:
-            self.get_logger().info("IK request pending, skipping new request")
+        if not goal_handle.accepted:
+            self.get_logger().warn('Gripper goal rejected')
+            self.gripper_open = None
+            self._gripper_finished()
             return
-        if not self.ik_client.service_is_ready():
-            self.get_logger().info("IK service not ready")
-            return
-        if self._last_valid_arm_q is None:
-            self.get_logger().info("No valid arm joint state available")
-            return
+        goal_handle.get_result_async().add_done_callback(lambda _: self._gripper_finished())
 
-        req = GetPositionIK.Request()
+    def _gripper_finished(self):
+        self.gripper_busy = False
+        pending = self.gripper_pending
+        self.gripper_pending = None
+        if pending is not None and pending != self.gripper_open:
+            self._send_gripper_goal(pending)
 
-        pik = PositionIKRequest()
-        pik.group_name = "fr3_arm"
-        pik.ik_link_name = "fr3_hand_tcp"
-        pik.pose_stamped = target_pose
-        pik.avoid_collisions = True
-        pik.timeout.sec = 0
-        pik.timeout.nanosec = int(0.05 * 1e9)
+    def _publish_fake_gripper(self):
+        step = float(self._value('gripper_open_speed')) * 0.05
+        self.fake_width += float(np.clip(self.fake_target - self.fake_width, -step, step))
+        msg = JointState()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.name = [str(name) for name in self._value('gripper_joint_names')]
+        # Each finger travels half of the opening width.
+        msg.position = [self.fake_width / 2.0] * len(msg.name)
+        self.fake_gripper_pub.publish(msg)
 
-        rs = RobotState()
-        rs.joint_state.name = list(self.arm_joint_names)
-        rs.joint_state.position = list(self._last_valid_arm_q)
-        pik.robot_state = rs
-
-        req.ik_request = pik
-
-        self._ik_pending = True
-        fut = self.ik_client.call_async(req)
-        fut.add_done_callback(self._on_ik_done)
-
-    def _on_ik_done(self, future) -> None:
-        self._ik_pending = False
-        try:
-            resp = future.result()
-        except Exception:
-            return
-
-        if resp.error_code.val != 1:
-            return
-
-        sol = resp.solution.joint_state
-        name_to_pos = {n: p for n, p in zip(sol.name, sol.position)}
-        try:
-            q_solution = [float(name_to_pos[j]) for j in self.arm_joint_names]
-        except Exception:
-            return
-
-        traj = JointTrajectory()
-        traj.header.stamp = self.get_clock().now().to_msg()
-        traj.joint_names = list(self.arm_joint_names)
-        
-        pt = JointTrajectoryPoint()
-        pt.positions = list(q_solution)
-        t = float(self.traj_time_from_start)
-        pt.time_from_start.sec = int(t)
-        pt.time_from_start.nanosec = int((t - int(t)) * 1e9)
-
-        traj.points = [pt]
-        self.traj_pub.publish(traj)
-
-    def _pid_step(self, e: np.ndarray, dt: float) -> np.ndarray:
-        if dt <= 0.0:
-            dt = 0.01
-
-        de = (e - self._prev_e) / dt
-
-        i_candidate = self._i + e * dt
-        i_candidate = np.clip(i_candidate, -self.pid_i_limit, self.pid_i_limit)
-
-        u = self.pid_kp * e + self.pid_ki * i_candidate + self.pid_kd * de
-        step = u * dt
-        step_sat = np.clip(step, -self.pid_step_limit, self.pid_step_limit)
-
-        saturated = (step != step_sat)
-        if np.any(saturated):
-            i_new = self._i.copy()
-            for k in range(3):
-                if not saturated[k]:
-                    i_new[k] = i_candidate[k]
-            self._i = i_new
-        else:
-            self._i = i_candidate
-
-        self._prev_e = e.copy()
-
-        return step_sat
-    
-    def timer_callback(self):
-        if not self.tracking or not self.armed:
-            return
-
-        if self.ee_origin is None or self.hand_origin_ps is None:
-            return
-
-        wp_base = self._waypoint_in_base()
-        if wp_base is None:
-            return
-
-        ee_pose = self.get_ee_pose()
-        if ee_pose is None:   # si implementas get_ee_pose() -> None cuando TF falla
-            return
-
-        self._g_stable_count = 0
-        self._g_last = None
-
-        # deltas mano (ajusta /1000 según unidades reales)
-        dx_hand = (wp_base.pose.position.x - self.hand_origin_ps.pose.position.x) * self.hand_scale
-        dy_hand = (wp_base.pose.position.y - self.hand_origin_ps.pose.position.y) * self.hand_scale
-        dz_hand = (self.hand_origin_ps.pose.position.z - wp_base.pose.position.z) * self.hand_scale
-        # remapeo con inversión
-        desired_x = float(self.ee_origin.position.x - dz_hand)  # mano Z -> robot X
-        desired_y = float(self.ee_origin.position.y - dx_hand)  # mano X -> robot Y
-        desired_z = float(self.ee_origin.position.z - dy_hand)  # mano Y -> robot Z (invertido)
-
-        # clamp límites
-        desired_x = min(max(desired_x, self.x_limits[0]), self.x_limits[1])
-        desired_y = min(max(desired_y, self.y_limits[0]), self.y_limits[1])
-        desired_z = min(max(desired_z, self.z_limits[0]), self.z_limits[1])
-
-        # dt
-        now = self.get_clock().now()
-        dt = (now - self._prev_t).nanoseconds * 1e-9
-        self._prev_t = now
-
-        e = np.array([
-            desired_x - float(ee_pose.position.x),
-            desired_y - float(ee_pose.position.y),
-            desired_z - float(ee_pose.position.z),
-        ], dtype=float)
-        
-        step = self._pid_step(e, dt)
-
-        target = PoseStamped()
-        target.header.stamp = now.to_msg()
-        target.header.frame_id = "fr3_link0"
-        target.pose.position.x = float(ee_pose.position.x + step[0])
-        target.pose.position.y = float(ee_pose.position.y + step[1])
-        target.pose.position.z = float(ee_pose.position.z + step[2])
-        target.pose.orientation = self.desired_ee_pose.orientation
-
-        self._send_ik_request(target)
 
 def main(args=None):
     rclpy.init(args=args)
-
-    cv_franka_bridge = CvFrankaBridge()
-
-    rclpy.spin(cv_franka_bridge)
+    node = CvFrankaBridge()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    except Exception:
+        # A callback interrupted by the shutdown (Ctrl-C) is not an error.
+        if rclpy.ok():
+            raise
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

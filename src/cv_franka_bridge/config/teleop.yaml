@@ -1,0 +1,62 @@
+# Parameters of the teleoperation bridge (hand pose + gestures -> twist commands).
+# Write numbers as floats (1.0, not 1).
+cv_franka_bridge:
+  ros__parameters:
+    hand_pose_topic: hand_pose
+    gesture_topic: right_gesture
+    twist_topic: /cartesian_impedance_twist_controller/cmd_twist
+    reference_pose_topic: /cartesian_impedance_twist_controller/reference_pose
+    base_frame: fr3_link0
+    ee_frame: fr3_hand_tcp
+    rate: 100.0                      # [Hz] rate of the twist commands
+
+    # --- Hand -> robot mapping --------------------------------------------------
+    # For each robot axis (x forward, y left, z up) the camera axis that drives it.
+    # Camera optical frame: x to the right of the image, y down, z away from the camera.
+    # Default: hand away from the camera -> robot forward, hand to the right of the
+    # image -> robot to its right (-y), hand up -> robot up.
+    hand_to_base_axes: ['z', '-x', '-y']
+    # Robot motion per metre of hand motion, for the robot x, y, z axes.
+    position_scale: [1.0, 1.0, 1.0]
+    # Box (robot base frame) the target is kept in. Keep it inside the box of the
+    # controller (reference.workspace_min/max).
+    workspace_min: [0.25, -0.45, 0.08]   # [m]
+    workspace_max: [0.70, 0.45, 0.80]    # [m]
+    max_target_offset: 0.6               # [m] farthest target from where tracking started
+
+    # --- Twist generation -------------------------------------------------------
+    # v = feedforward_gain * hand_velocity + kp * (target - reference)
+    kp: 4.0                          # [1/s] keep kp <= max acceleration / max speed
+    feedforward_gain: 0.8            # 0 = pure proportional (more lag), 1 = full feed-forward
+    velocity_filter_cutoff: 4.0      # [Hz] low-pass of the hand velocity estimate
+    max_extrapolation: 0.05          # [s] prediction of the hand between camera frames
+    deadband: 0.003                  # [m]   position error that is ignored (anti-jitter)
+    velocity_deadband: 0.01          # [m/s] hand speed that is ignored (anti-jitter)
+    max_linear_speed: 0.25           # [m/s]
+
+    # --- Robustness -------------------------------------------------------------
+    hand_timeout: 0.3                # [s] no hand pose for this long -> hold
+    reference_timeout: 0.5           # [s]
+    max_hand_jump: 0.15              # [m] larger jumps of the hand re-anchor the mapping
+    resume_after_loss: true          # continue (without a jump) when the hand reappears
+    gesture_hold_time: 1.0           # [s] a gesture must be held this long to trigger
+    gesture_grace_time: 0.2          # [s] shorter misclassified frames do not reset it
+    release_hold_time: 0.3           # [s] lowering the thumb: CLUTCH -> TRACKING
+    moving_speed_threshold: 0.005    # [m/s] above this the robot is shown as moving
+    status_rate: 30.0                # [Hz] /teleop_status (overlay of /cv_image)
+
+    # --- Gripper ----------------------------------------------------------------
+    gripper_mode: franka             # franka | fake (animate in RViz) | topic (Gazebo) | none
+    gripper_namespace: fr3_gripper   # action servers <namespace>/grasp and <namespace>/move
+    gripper_open_width: 0.08         # [m]
+    gripper_open_speed: 0.1          # [m/s]
+    grasp_width: 0.03                # [m] expected object size ...
+    grasp_epsilon_inner: 0.03        # ... minus this
+    grasp_epsilon_outer: 0.05        # ... plus this, still counts as a successful grasp
+    grasp_speed: 0.1                 # [m/s]
+    grasp_force: 20.0                # [N]
+    # gripper_mode: topic -> Float64MultiArray with these values on gripper_command_topic
+    # (teleop_gazebo.launch.py: force on each finger, positive opens).
+    gripper_command_topic: /gripper_effort_controller/commands
+    gripper_open_command: [5.0, 5.0]
+    gripper_close_command: [-10.0, -10.0]

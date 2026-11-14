@@ -1,0 +1,54 @@
+# ros2_control configuration used by teleop.launch.py.
+controller_manager:
+  ros__parameters:
+    update_rate: 1000  # Hz
+
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+
+    franka_robot_state_broadcaster:
+      type: franka_robot_state_broadcaster/FrankaRobotStateBroadcaster
+
+    cartesian_impedance_twist_controller:
+      type: cartesian_impedance_twist_controller/CartesianImpedanceTwistController
+
+franka_robot_state_broadcaster:
+  ros__parameters:
+    arm_id: fr3
+
+# All the parameters are documented in
+# cartesian_impedance_twist_controller/config/cartesian_impedance_twist_controller.yaml
+cartesian_impedance_twist_controller:
+  ros__parameters:
+    # base_link and ee_link are set by teleop.launch.py (<arm_id>_link0 and the
+    # `ee_link` launch argument, by default <arm_id>_hand_tcp).
+    command_interface: effort
+
+    stiffness:
+      translation: [500.0, 500.0, 500.0]   # [N/m]
+      rotation: [25.0, 25.0, 25.0]         # [Nm/rad]
+    damping_ratio:
+      translation: 1.0
+      rotation: 0.7
+    nullspace:
+      stiffness: 5.0
+      damping_ratio: 1.0
+
+    twist:
+      max_linear_velocity: 0.25            # [m/s]
+      max_angular_velocity: 0.8            # [rad/s]
+      max_linear_acceleration: 1.5         # [m/s^2]
+      max_angular_acceleration: 4.0        # [rad/s^2]
+      command_timeout: 0.2                 # [s]
+
+    reference:
+      max_position_lead: 0.06              # [m]  -> at most 30 N of spring force
+      max_orientation_lead: 0.3            # [rad]
+      workspace_min: [0.20, -0.50, 0.05]   # [m]
+      workspace_max: [0.75, 0.50, 0.85]    # [m]
+
+    limits:
+      max_force: 50.0                      # [N]
+      max_torque: 12.0                     # [Nm]
+      joint_torque_scale: 0.8
+      torque_rate: 1000.0                  # [Nm/s]

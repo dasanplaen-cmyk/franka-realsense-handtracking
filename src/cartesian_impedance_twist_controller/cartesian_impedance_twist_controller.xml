@@ -1,0 +1,9 @@
+<library path="cartesian_impedance_twist_controller">
+  <class name="cartesian_impedance_twist_controller/CartesianImpedanceTwistController"
+         type="cartesian_impedance_twist_controller::CartesianImpedanceTwistController"
+         base_class_type="controller_interface::ControllerInterface">
+    <description>
+      Cartesian impedance controller (joint torque interface) commanded with twists.
+    </description>
+  </class>
+</library>

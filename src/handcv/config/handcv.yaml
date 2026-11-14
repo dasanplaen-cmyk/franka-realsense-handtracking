@@ -1,0 +1,53 @@
+# Parameters of the hand tracking node (handcv).
+handcv:
+  ros__parameters:
+    color_topic: /camera/camera/color/image_raw
+    # The depth image MUST be aligned to the colour image (align_depth.enable:=true).
+    depth_topic: /camera/camera/aligned_depth_to_color/image_raw
+    camera_info_topic: /camera/camera/color/camera_info
+
+    # xyz: stereo / depth camera (RealSense), the depth of the palm is measured.
+    # xy:  normal camera (webcam), no depth: z is fixed at fixed_depth and x, y are the
+    #      image motion scaled to that distance (hand at fixed_depth -> 1:1 motion).
+    # camera.launch.py sets it from its camera_type argument (stereo -> xyz, mono -> xy).
+    tracking_mode: xyz
+    fixed_depth: 0.5           # [m] xy mode: typical distance between hand and camera
+    fallback_hfov_deg: 60.0    # [deg] horizontal field of view, used when the camera
+                               #       info is not calibrated (usb_cam publishes K = 0)
+
+    # Which hand to follow. MediaPipe assumes a mirrored (selfie) image, so with the
+    # non-mirrored RealSense image the labels can appear swapped: if your right hand
+    # is drawn as "Left" in /cv_image, set this to "Left".
+    hand_label: Right
+    num_hands: 2
+    min_hand_detection_confidence: 0.6
+    min_hand_presence_confidence: 0.6
+    min_tracking_confidence: 0.6
+    # Gestures below this score are reported as "None".
+    gesture_min_score: 0.5
+
+    # Depth of the palm: median of the valid pixels in a window around its centre.
+    depth_unit: 0.001          # [m] per unit of the 16 bit depth image
+    depth_min: 0.15            # [m] closer values are ignored
+    depth_max: 1.5             # [m] farther values are ignored (background)
+    depth_window_ratio: 0.2    # half window size as a fraction of the palm size
+    depth_window_min: 3        # [px]
+    depth_window_max: 20       # [px]
+    max_depth_age: 0.15        # [s] largest colour/depth time difference
+    max_depth_jump: 0.10       # [m] larger changes between frames are outliers ...
+    max_jump_frames: 6         # ... unless they persist for this many frames
+    depth_hold_time: 0.3       # [s] depth dropouts shorter than this are bridged
+    reset_time: 0.5            # [s] hand lost for longer -> the filters restart
+
+    # One Euro filter: cutoff = min_cutoff + beta * speed.
+    #   jitter when the hand is still  -> lower min_cutoff
+    #   lag when the hand moves fast   -> raise beta
+    filter:
+      min_cutoff: 1.0          # [Hz]        lateral position (x, y)
+      beta: 15.0               # [Hz/(m/s)]
+      d_cutoff: 1.0            # [Hz]        speed estimate
+      depth_min_cutoff: 0.7    # [Hz]        depth (z) is noisier than x, y
+      depth_beta: 10.0         # [Hz/(m/s)]
+
+    publish_annotated_image: true   # /cv_image, only computed while subscribed
+    log_statistics: true            # frame rate and processing time every 10 s

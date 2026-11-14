@@ -1,0 +1,17 @@
+controller_manager:
+  ros__parameters:
+    update_rate: 500  # Hz
+
+    cartesian_impedance_twist_controller:
+      type: cartesian_impedance_twist_controller/CartesianImpedanceTwistController
+
+cartesian_impedance_twist_controller:
+  ros__parameters:
+    base_link: fr3_link0
+    ee_link: fr3_hand_tcp
+    # Mock hardware has no dynamics: follow the reference kinematically.
+    command_interface: position
+    twist:
+      max_linear_velocity: 0.25
+      max_linear_acceleration: 1.5
+      command_timeout: 0.2

@@ -1,0 +1,6 @@
+# Overrides applied on top of teleop_controllers.yaml when use_fake_hardware:=true.
+# Mock hardware has no dynamics: torques would not move anything, so the controller
+# follows the same twist-driven reference by commanding joint positions.
+cartesian_impedance_twist_controller:
+  ros__parameters:
+    command_interface: position

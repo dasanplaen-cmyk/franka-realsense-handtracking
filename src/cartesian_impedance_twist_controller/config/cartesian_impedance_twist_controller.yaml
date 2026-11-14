@@ -1,0 +1,64 @@
+# Default / reference parameters of the CartesianImpedanceTwistController.
+# Units are SI. Write numbers as floats (500.0, not 500).
+cartesian_impedance_twist_controller:
+  ros__parameters:
+    # Kinematic chain that is controlled (must contain exactly 7 moving joints).
+    base_link: fr3_link0
+    ee_link: fr3_hand_tcp
+
+    # effort   -> Cartesian impedance through the joint torque interface (real robot, Gazebo)
+    # position -> kinematic tracking, no compliance (mock hardware / RViz only)
+    command_interface: effort
+
+    # Virtual spring between the end effector and the reference pose (base frame axes).
+    stiffness:
+      translation: [500.0, 500.0, 500.0]   # [N/m]
+      rotation: [25.0, 25.0, 25.0]         # [Nm/rad]
+    # Damping D = 2 * ratio * sqrt(stiffness)
+    damping_ratio:
+      translation: 1.0
+      rotation: 0.7
+    # 1.0: the damper acts on the velocity error (no lag while moving), 0.0: on the velocity.
+    velocity_feedforward: 1.0
+
+    # Posture of the redundant joint (elbow). Reference = posture at activation.
+    nullspace:
+      stiffness: 5.0                       # [Nm/rad]
+      damping_ratio: 1.0
+
+    # Limits applied to the incoming twist commands.
+    twist:
+      max_linear_velocity: 0.25            # [m/s]
+      max_angular_velocity: 0.8            # [rad/s]
+      max_linear_acceleration: 1.5         # [m/s^2]
+      max_angular_acceleration: 4.0        # [rad/s^2]
+      command_timeout: 0.2                 # [s] no command for this long -> stop
+
+    reference:
+      # The reference never runs further ahead of the real end effector than this.
+      # Maximum spring force when blocked = stiffness * max_position_lead (30 N here).
+      max_position_lead: 0.06              # [m]
+      max_orientation_lead: 0.3            # [rad]
+      # Box (base frame) the reference position is confined to.
+      workspace_min: [0.20, -0.50, 0.05]   # [m]
+      workspace_max: [0.75, 0.50, 0.85]    # [m]
+
+    dynamics:
+      compensate_coriolis: true
+      # The Franka controller (and the Franka Gazebo plugin) already compensate gravity.
+      compensate_gravity: false
+
+    limits:
+      max_force: 50.0                      # [N]  saturation of the task force
+      max_torque: 12.0                     # [Nm] saturation of the task torque
+      joint_torque_scale: 0.8              # fraction of the URDF effort limits
+      torque_rate: 1000.0                  # [Nm/s]
+
+    # Spring-damper that keeps the joints away from their limits.
+    joint_limits:
+      margin: 0.15                         # [rad]
+      stiffness: 100.0                     # [Nm/rad]
+      damping: 5.0                         # [Nms/rad]
+
+    velocity_filter_cutoff: 100.0          # [Hz] low-pass on joint velocities, 0 = off
+    state_publish_rate: 100.0              # [Hz] ~/reference_pose, ~/current_pose, ~/commanded_wrench
