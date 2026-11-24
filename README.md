@@ -1,6 +1,6 @@
 # Franka Hand Tracking
 
-Teleoperation of the **Franka FR3** robot with your hand, using an **Intel RealSense** camera, **MediaPipe** and **ROS 2 Humble**.
+Teleoperation of the **Franka FR3** robot with your hand, using an **Intel RealSense** camera, **MediaPipe** and **ROS 2 Jazzy** (Ubuntu 24.04).
 
 The camera detects the hand (3D position and gesture). The hand position is turned into **Cartesian velocity commands (twists)** for a **Cartesian impedance controller** running in `ros2_control` on the torque interface of `franka_ros2`. There is no inverse kinematics and no MoveIt: the robot behaves as if its end effector were attached by a spring-damper to a reference pose that moves with the hand.
 
@@ -57,28 +57,16 @@ Simulated hardware (`mock_components`) has no dynamics, so the controller follow
 ros2 launch cv_franka_bridge teleop_gazebo.launch.py
 ```
 
-Here the controller runs in **torque mode, as on the real robot**: Franka's Gazebo plugin (`franka_ign_ros2_control`) compensates gravity like the Franka controller does, and our controller adds the impedance. It is the closest test to the real robot (compliance, gain stability, blocked robot...). The gripper opens and closes by applying a force to both fingers, so it can grasp objects.
+Here the controller runs in **torque mode, as on the real robot**: Franka's Gazebo hardware (`franka_gazebo_hardware/FrankaGazeboHardwareInterface`, loaded by `gz_ros2_control`) compensates gravity like the Franka controller does, and our controller adds the impedance. It is the closest test to the real robot (compliance, gain stability, blocked robot...). The gripper opens and closes by applying a force to both fingers, so it can grasp objects.
 
 **Scene** (`scene`):
 
 - `table` (default): the FR3 on a table with a red, a green and a blue cube (4.5 cm, 50 g) with physics (`cv_franka_bridge/worlds/table_cubes.sdf`). The table surface is z = 0 in the robot base frame and the cubes are in front of the robot at x = 0.5 m, y = −0.15 / 0 / 0.15 m. In this scene the workspace goes down to the table so the cubes can be picked up.
 - `empty`: the robot on the ground of an empty world.
 
-**Gripper requirement:** `franka_ign_ros2_control` 2.2.0 has a bug: it adds to the fingers a gravity term read outside its 7-element array (`ign_system.cpp`, `joint_efforts[i]` with `i` ≥ 7), so the fingers open by themselves or do not respond. Patch it and rebuild:
+**Second finger:** the second finger of the Franka Hand has a `<mimic>` tag, which is not enforced on effort-driven joints. The launch file adds that joint to the `ros2_control` block of the generated URDF with `mimic="false"` (required by ros2_control in Jazzy for a mimic joint with command interfaces), so the gripper controller (`gripper_effort_controller`) drives both fingers.
 
-```cpp
-// franka_gazebo/franka_ign_ros2_control/src/ign_system.cpp, IgnitionSystem::write()
-if (i < joint_efforts.size()) {
-  jointEffortCmd->Data()[0] += joint_efforts[i];
-}
-```
-```sh
-cd ~/franka_ros2_ws && colcon build --symlink-install --packages-select franka_ign_ros2_control
-```
-
-In addition, Gazebo Fortress ignores the `<mimic>` tag of the second finger; the launch file adds that joint to the `ros2_control` block of the generated URDF so the gripper controller (`gripper_effort_controller`) drives both fingers.
-
-Requirements: `franka_ros2` built with `franka_gazebo`, and Gazebo Fortress (`ign gazebo`). `ros_gz` is **not** needed: Gazebo is started directly and the robot is spawned with Gazebo's `create` service.
+Requirements: `franka_ros2` (`jazzy` branch) built with `franka_gazebo_bringup`, `franka_gazebo_hardware` and `gz_ros2_control` (all in its `dependency.repos`), and Gazebo Harmonic (`gz sim`). `ros_gz` is **not** needed: Gazebo is started directly and the robot is spawned with Gazebo's `create` service.
 
 Arguments: `camera_type` (see [Camera](#camera-stereo-x-y-z-or-normal-x-y)), `gz_gui:=false` (no Gazebo window), `scene`, `use_camera`, `use_teleop`, `use_rviz`, `load_gripper`, `controllers_file` (gains, default `cv_franka_bridge/config/teleop_controllers_gazebo.yaml`).
 
@@ -92,9 +80,9 @@ ros2 topic pub -r 50 /cartesian_impedance_twist_controller/cmd_twist geometry_ms
 
 RViz opens with the fixed frame `fr3_link0`: the RViz configuration of `franka_description` uses `base`, a link that does not exist in the Gazebo URDF (its root is `world`), and with it RViz cannot transform anything and does not draw the robot.
 
-Details: `franka_description` hardcodes the controller YAML of the Gazebo plugin in the URDF (`franka_gazebo_bringup/config/franka_gazebo_controllers.yaml`); the launch file replaces it with `controllers_file` in the generated URDF, without modifying `franka_ros2`. The `joint_state_broadcaster` (inside Gazebo) stamps its messages with simulation time; `joint_state_publisher` republishes them on `/joint_states` with the system time, so RViz and TF work without a `/clock` bridge.
+Details: the robot is generated from `franka_gazebo_bringup/urdf/franka_arm.gazebo.xacro` (in Jazzy, `franka_description` no longer contains the ros2_control/Gazebo blocks). That xacro hardcodes the controller YAML of the Gazebo plugin in the URDF (`franka_gazebo_bringup/config/franka_gazebo_controllers.yaml`); the launch file replaces it with `controllers_file` in the generated URDF, without modifying `franka_ros2`. The `joint_state_broadcaster` (inside Gazebo) stamps its messages with simulation time; `joint_state_publisher` republishes them on `/joint_states` with the system time, so RViz and TF work without a `/clock` bridge.
 
-> If Gazebo prints `Failed to load system plugin [franka_ign_ros2_control-system]` and `libpinocchio_*.so.3.x: cannot open shared object file`, apt upgraded `ros-humble-pinocchio` after `franka_ros2` was built. Rebuild it: `cd ~/franka_ros2_ws && colcon build --symlink-install --packages-above libfranka`. (The same problem also breaks `franka_hardware`, used for the real robot.)
+> If Gazebo prints `Failed to load system plugin [gz_ros2_control-system]` or `libpinocchio_*.so.3.x: cannot open shared object file`, apt upgraded `ros-jazzy-pinocchio` after `franka_ros2` was built. Rebuild it: `cd ~/franka_ros2_ws && colcon build --symlink-install --packages-above libfranka`. (The same problem also breaks `franka_hardware`, used for the real robot.)
 
 ### Real robot
 

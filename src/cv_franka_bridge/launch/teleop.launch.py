@@ -40,15 +40,16 @@ def launch_setup(context, *args, **kwargs):
     use_rviz = is_true(context, 'use_rviz')
 
     bridge_share = get_package_share_directory('cv_franka_bridge')
-    description_share = get_package_share_directory('franka_description')
 
     # ------------------------------------------------------------------ robot model
-    xacro_file = os.path.join(description_share, 'robots', arm_id, arm_id + '.urdf.xacro')
+    # Since franka_ros2 for Jazzy the ros2_control block (franka_hardware or mock
+    # components) lives in franka_bringup, not in franka_description.
+    xacro_file = os.path.join(
+        get_package_share_directory('franka_bringup'), 'urdf', 'franka_arm.urdf.xacro')
     robot_description = xacro.process_file(
         xacro_file,
         mappings={
-            'ros2_control': 'true',
-            'arm_id': arm_id,
+            'robot_type': arm_id,
             'robot_ip': robot_ip,
             'hand': 'true' if load_gripper else 'false',
             'use_fake_hardware': 'true' if use_fake_hardware else 'false',
