@@ -1,6 +1,20 @@
 # Franka Hand Tracking
 
-Teleoperation of the **Franka FR3** robot with your hand, using an **Intel RealSense** camera, **MediaPipe** and **ROS 2 Jazzy** (Ubuntu 24.04).
+Teleoperation of the **Franka FR3** robot with your hand, using an **Intel RealSense** camera (or a normal webcam), **MediaPipe** and **ROS 2**.
+
+> **Only tested in simulation.** The controller and the latest changes ran in Gazebo, in RViz and with simulated hardware, **not on a physical FR3**. Read [First run on the real robot](#first-run-on-the-real-robot) before using one.
+
+## Which ROS 2 version?
+
+| ROS 2 | Ubuntu | Gazebo | Which code to use |
+|---|---|---|---|
+| **Jazzy** | 24.04 | Harmonic | `main`: this README. Latest changes built and tested here |
+| **Humble** | 22.04 | Fortress | The [last Humble version](https://github.com/dasanplaen-cmyk/franka-realsense-handtracking/tree/fc4e3a9) (commit `fc4e3a9`), with its own README. See [Humble](#humble-ubuntu-2204) |
+| Others (Kilted, Rolling...) | - | - | Not tested |
+
+`main` does not work on Humble because Franka reorganised its packages (`franka_ros2`, `franka_description`) for Jazzy, and the launch files use the new ones. Not sure which version you have? `ls /opt/ros` prints it.
+
+You do not need the robot or the RealSense to try it: start with the [simulation in RViz](#simulation-in-rviz-no-robot) and `camera_type:=mono`.
 
 The camera detects the hand (3D position and gesture). The hand position is turned into **Cartesian velocity commands (twists)** for a **Cartesian impedance controller** running in `ros2_control` on the torque interface of `franka_ros2`. There is no inverse kinematics and no MoveIt: the robot behaves as if its end effector were attached by a spring-damper to a reference pose that moves with the hand.
 
@@ -24,20 +38,57 @@ Adapted from [gjcliff/FrankaTeleop](https://github.com/gjcliff/FrankaTeleop).
 
 ## Installation
 
-1. Install [franka_ros2](https://github.com/frankaemika/franka_ros2) (`jazzy` branch, tested with **v3.6.1** + `franka_description` 2.9.0) and the [realsense-ros](https://github.com/IntelRealSense/realsense-ros/tree/ros2-development) camera driver.
-2. MediaPipe:
+### Jazzy (Ubuntu 24.04)
+
+Install ROS 2 with the [official guide](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html) if you do not have it yet. Then:
+
+1. Install [franka_ros2](https://github.com/frankaemika/franka_ros2) (`jazzy` branch, tested with **v3.6.1** + `franka_description` 2.9.0) following its README. The rest of this guide expects its workspace in `~/franka_ros2_ws`.
+2. Install the camera drivers ([RealSense](https://github.com/IntelRealSense/realsense-ros/tree/ros2-development) and normal webcam):
    ```sh
-   pip install mediapipe
+   sudo apt install ros-jazzy-realsense2-camera ros-jazzy-usb-cam
    ```
-   `handcv` does not use `cv_bridge`, so it works with NumPy 2 and OpenCV 5.
-3. Clone and build, with the `franka_ros2` workspace sourced:
+3. Install MediaPipe:
    ```sh
+   PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install --user mediapipe
+   ```
+   Ubuntu 24.04 refuses to install Python packages with `pip` without that variable. It goes to your user folder (`~/.local`), not to the system. `handcv` does not use `cv_bridge`, so it works with NumPy 2 and OpenCV 5.
+4. Clone and build, with the `franka_ros2` workspace sourced:
+   ```sh
+   source /opt/ros/jazzy/setup.bash
    source ~/franka_ros2_ws/install/setup.bash
-   git clone https://github.com/Bravo-Robots/franka-realsense-handtracking.git
-   cd franka-realsense-handtracking
+   git clone https://github.com/dasanplaen-cmyk/franka-realsense-handtracking.git ~/franka-realsense-handtracking
+   cd ~/franka-realsense-handtracking
    colcon build --symlink-install
    source install/setup.bash
    ```
+
+Every new terminal needs the three `source` lines: ROS, `franka_ros2` and this repo.
+
+### Humble (Ubuntu 22.04)
+
+Use the last version written for Humble. It needs `franka_ros2` **v2.2.0** and `franka_description` 1.3.0, and does not have the later fixes (gripper requests, `arm_id` and `load_gripper` in Gazebo):
+
+```sh
+source /opt/ros/humble/setup.bash
+source ~/franka_ros2_ws/install/setup.bash
+git clone https://github.com/dasanplaen-cmyk/franka-realsense-handtracking.git ~/franka-realsense-handtracking
+cd ~/franka-realsense-handtracking
+git checkout fc4e3a9
+colcon build --symlink-install
+source install/setup.bash
+```
+
+Then follow [the README of that version](https://github.com/dasanplaen-cmyk/franka-realsense-handtracking/blob/fc4e3a9/README.md), not this one: it explains a patch that the gripper needs in Gazebo.
+
+### Common problems
+
+| Symptom | Fix |
+|---|---|
+| `ros2: command not found` or `Package 'cv_franka_bridge' not found` | One of the three `source` lines is missing in this terminal |
+| `package 'franka_bringup' not found` | `source ~/franka_ros2_ws/install/setup.bash`, then source this repo again |
+| `error: externally-managed-environment` | Use the `pip` command of step 3, with its variable |
+| `No module named 'mediapipe'` when launching | MediaPipe was installed inside a virtual environment: `deactivate` and install it again with step 3 |
+| Errors after changing ROS version | Delete `build`, `install` and `log`, and build again |
 
 The controller only depends on `ros2_control`, KDL and Eigen (not on libfranka), so it does not depend on the version of `franka_ros2`. The launch files do: they use the packages and arguments of its `jazzy` branch.
 
