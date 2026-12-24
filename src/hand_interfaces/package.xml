@@ -3,7 +3,7 @@
 <package format="3">
   <name>hand_interfaces</name>
   <version>0.0.1</version>
-  <description>Interfaces to support hand tracking via computer visison</description>
+  <description>Interfaces to support hand tracking via computer vision</description>
   <maintainer email="gclifford@u.northwestern.edu">Graham Clifford</maintainer>
   <license>APLv2</license>
 

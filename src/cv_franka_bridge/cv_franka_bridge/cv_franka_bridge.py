@@ -130,7 +130,7 @@ class CvFrankaBridge(Node):
         self.declare_parameter('gripper_command_topic', '/gripper_effort_controller/commands')
         self.declare_parameter('gripper_open_command', [5.0, 5.0])
         self.declare_parameter('gripper_close_command', [-10.0, -10.0])
-        self.declare_parameter('gripper_namespace', 'fr3_gripper')
+        self.declare_parameter('gripper_namespace', 'franka_gripper')
         self.declare_parameter('gripper_joint_names', ['fr3_finger_joint1', 'fr3_finger_joint2'])
         self.declare_parameter('gripper_open_width', 0.08)
         self.declare_parameter('gripper_open_speed', 0.1)
@@ -261,7 +261,8 @@ class CvFrankaBridge(Node):
         if msg.header.frame_id and msg.header.frame_id != self.base_frame:
             self.get_logger().warn(
                 f"The reference pose is in frame '{msg.header.frame_id}' but base_frame is "
-                f"'{self.base_frame}'", throttle_duration_sec=5.0)
+                f"'{self.base_frame}': ignoring it", throttle_duration_sec=5.0)
+            return
         self.reference_position = np.array(
             [msg.pose.position.x, msg.pose.position.y, msg.pose.position.z], dtype=float)
         self.reference_received = time.monotonic()
@@ -273,13 +274,14 @@ class CvFrankaBridge(Node):
     def _pending_action(self, gesture):
         """Return the action the held gesture triggers in the current state ('' for none)."""
         following = self.state in (TRACKING, HOLD)
+        gripper_open = self._requested_gripper_state()
         if gesture == 'Thumb_Up' and self.state != CLUTCH:
             return 'ARM / CLUTCH'
         if gesture == 'Thumb_Down' and self.state != DISARMED:
             return 'STOP'
-        if gesture == 'Closed_Fist' and following and self.gripper_open is not False:
+        if gesture == 'Closed_Fist' and following and gripper_open is not False:
             return 'CLOSE GRIPPER'
-        if gesture == 'Open_Palm' and following and self.gripper_open is not True:
+        if gesture == 'Open_Palm' and following and gripper_open is not True:
             return 'OPEN GRIPPER'
         return ''
 
@@ -332,7 +334,8 @@ class CvFrankaBridge(Node):
             msg.action = 'FOLLOW HAND'
             msg.progress = float(min((now - self.last_thumb_up) / max(
                 self.release_hold_time, 1e-6), 1.0)) if gesture != 'Thumb_Up' else 0.0
-        msg.gripper = {True: 'OPEN', False: 'CLOSED'}.get(self.gripper_open, 'UNKNOWN')
+        msg.gripper = {True: 'OPEN', False: 'CLOSED'}.get(
+            self._requested_gripper_state(), 'UNKNOWN')
         self.status_pub.publish(msg)
 
     # --------------------------------------------------------------- control loop
@@ -442,9 +445,13 @@ class CvFrankaBridge(Node):
         elif self.gripper_mode != 'none':
             raise ValueError("gripper_mode must be 'franka', 'fake', 'topic' or 'none'")
 
+    def _requested_gripper_state(self):
+        """Return the newest request: open (True), closed (False) or unknown (None)."""
+        return self.gripper_open if self.gripper_pending is None else self.gripper_pending
+
     def command_gripper(self, open_gripper):
         """Open (True) or close (False) the gripper; repeated commands are ignored."""
-        if self.gripper_open is not None and self.gripper_open == open_gripper:
+        if self._requested_gripper_state() == open_gripper:
             return
         if self.gripper_mode == 'none':
             return
@@ -461,8 +468,9 @@ class CvFrankaBridge(Node):
             self.get_logger().info('Gripper: ' + ('open' if open_gripper else 'close'))
             return
         if self.gripper_busy:
-            # The gripper executes one action at a time: remember the newest request.
-            self.gripper_pending = open_gripper
+            # The gripper executes one action at a time: remember the newest request. Going
+            # back to what is being executed right now cancels the request in between.
+            self.gripper_pending = None if open_gripper == self.gripper_open else open_gripper
             return
         self._send_gripper_goal(open_gripper)
 
@@ -496,6 +504,7 @@ class CvFrankaBridge(Node):
             goal_handle = future.result()
         except Exception as error:  # noqa: B902
             self.get_logger().error(f'Gripper goal failed: {error}')
+            self.gripper_open = None      # unknown: the same gesture may try again
             self._gripper_finished()
             return
         if not goal_handle.accepted:
@@ -503,7 +512,19 @@ class CvFrankaBridge(Node):
             self.gripper_open = None
             self._gripper_finished()
             return
-        goal_handle.get_result_async().add_done_callback(lambda _: self._gripper_finished())
+        goal_handle.get_result_async().add_done_callback(self._gripper_result)
+
+    def _gripper_result(self, future):
+        try:
+            result = future.result().result
+            success, reason = bool(result.success), result.error
+        except Exception as error:  # noqa: B902
+            success, reason = False, str(error)
+        if not success:
+            self.get_logger().warn(
+                'The gripper did not finish the motion' + (f': {reason}' if reason else ''))
+            self.gripper_open = None      # unknown: the same gesture may try again
+        self._gripper_finished()
 
     def _gripper_finished(self):
         self.gripper_busy = False

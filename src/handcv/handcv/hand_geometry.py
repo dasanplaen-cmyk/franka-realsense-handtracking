@@ -191,7 +191,9 @@ class HandPositionEstimator:
         the position is currently unknown.
 
         """
-        if self._last_update is not None and t - self._last_update > self.reset_time:
+        # The absolute value also covers a camera clock that was set back: the filters
+        # ignore old samples, so without a restart the position would stay frozen.
+        if self._last_update is not None and abs(t - self._last_update) > self.reset_time:
             self.reset()
         depth = self._gated_depth(depth, t)
         if depth is None:

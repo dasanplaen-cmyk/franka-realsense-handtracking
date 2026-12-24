@@ -53,6 +53,17 @@ def test_yuyv():
     assert np.all(np.abs(image_to_rgb(msg).astype(int) - 128) <= 1)
 
 
+@pytest.mark.parametrize('encoding, order', [
+    ('yuyv', 'YUYV'), ('yuv422_yuy2', 'YUYV'), ('uyvy', 'UYVY'), ('yuv422', 'UYVY')])
+def test_yuv422_byte_order(encoding, order):
+    # A saturated red: Y=76, U=85, V=255.
+    red = {'YUYV': [76, 85, 76, 255], 'UYVY': [85, 76, 255, 76]}[order]
+    msg = Image()
+    msg.height, msg.width, msg.encoding, msg.step = 2, 4, encoding, 8
+    msg.data = bytes(red * 4)
+    assert np.all(np.abs(image_to_rgb(msg).astype(int) - [254, 0, 0]) <= 2)
+
+
 def test_unknown_encoding():
     msg = make_image(np.zeros((2, 2), np.uint8), 'bayer_rggb8')
     with pytest.raises(ValueError):

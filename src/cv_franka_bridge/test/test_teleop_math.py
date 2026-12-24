@@ -59,6 +59,19 @@ def test_velocity_estimator():
     assert np.allclose(estimator.velocity, 0.0)
 
 
+def test_velocity_estimator_survives_a_clock_set_back():
+    estimator = VelocityEstimator(cutoff=4.0)
+    for i in range(30):
+        estimator.update([0.1 * i / 30.0, 0.0, 0.0], 1000.0 + i / 30.0)
+    # The old velocity must not be kept for ever ...
+    estimator.update([0.0, 0.0, 0.0], 10.0)
+    assert np.allclose(estimator.velocity, 0.0)
+    # ... and the estimate goes on with the new clock.
+    for i in range(1, 60):
+        estimator.update([-0.2 * i / 30.0, 0.0, 0.0], 10.0 + i / 30.0)
+    assert np.allclose(estimator.velocity, [-0.2, 0.0, 0.0], atol=5e-3)
+
+
 def feed(hold, gesture, t0, duration, rate=30.0):
     """Feed one gesture at camera rate; return the triggered gestures and the end time."""
     fired = []

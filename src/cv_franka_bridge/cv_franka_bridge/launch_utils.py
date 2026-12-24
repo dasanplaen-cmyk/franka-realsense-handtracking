@@ -6,11 +6,45 @@ from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+import yaml
+
+# Name of the node of franka_gripper: its actions and joint states live below it.
+GRIPPER_NAME = 'franka_gripper'
+
+# Highest damping_ratio.rotation that is stable in Gazebo without the hand. The last link
+# alone has almost no inertia (6e-5 kg m^2) and Gazebo does not model the one of the motor:
+# with the usual value (0.7) joint 7 vibrates at 1 kHz and shakes the whole arm.
+BARE_FLANGE_ROTATION_DAMPING = 0.1
 
 
 def is_true(context, name):
     """Return the value of a boolean launch argument."""
     return LaunchConfiguration(name).perform(context).strip().lower() in ('true', '1', 'yes')
+
+
+def adapt_controllers_file(source, target, arm_id, base_link, ee_link, load_gripper=True):
+    """
+    Write to `target` the controller parameters of `source` for the selected robot.
+
+    The Gazebo plugin reads its parameters from one file, so what depends on the launch
+    arguments (controlled chain and names of the finger joints) has to be written there.
+    Without the gripper the rotational damping is limited, see BARE_FLANGE_ROTATION_DAMPING.
+    """
+    with open(source) as source_file:
+        config = yaml.safe_load(source_file)
+    controller = config.setdefault('cartesian_impedance_twist_controller', {})
+    parameters = controller.setdefault('ros__parameters', {})
+    parameters.update({'base_link': base_link, 'ee_link': ee_link})
+    if not load_gripper:
+        damping = parameters.setdefault('damping_ratio', {})
+        damping['rotation'] = min(
+            damping.get('rotation', BARE_FLANGE_ROTATION_DAMPING), BARE_FLANGE_ROTATION_DAMPING)
+    gripper = config.get('gripper_effort_controller')
+    if gripper:
+        gripper['ros__parameters']['joints'] = [
+            f'{arm_id}_finger_joint1', f'{arm_id}_finger_joint2']
+    with open(target, 'w') as target_file:
+        yaml.safe_dump(config, target_file, sort_keys=False)
 
 
 def rviz_node(fixed_frame):
@@ -72,7 +106,7 @@ def operator_nodes(context, arm_id, base_link, ee_link, gripper_mode,
             'base_frame': base_link,
             'ee_frame': ee_link,
             'gripper_mode': gripper_mode,
-            'gripper_namespace': arm_id + '_gripper',
+            'gripper_namespace': GRIPPER_NAME,
             'gripper_joint_names': [arm_id + '_finger_joint1', arm_id + '_finger_joint2'],
         }
         parameters.update(extra_bridge_parameters or {})

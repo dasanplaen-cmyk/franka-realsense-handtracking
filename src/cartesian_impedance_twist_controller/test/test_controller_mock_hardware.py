@@ -40,6 +40,13 @@ def generate_test_description():
     with open(os.path.join(HERE, 'urdf', 'fr3_mock_hardware.urdf')) as urdf_file:
         robot_description = urdf_file.read()
 
+    # The controller manager takes the robot description from the topic of this node.
+    state_publisher = launch_ros.actions.Node(
+        package='robot_state_publisher',
+        executable='robot_state_publisher',
+        parameters=[{'robot_description': robot_description}],
+        output='screen',
+    )
     control_node = launch_ros.actions.Node(
         package='controller_manager',
         executable='ros2_control_node',
@@ -56,6 +63,7 @@ def generate_test_description():
         output='screen',
     )
     return launch.LaunchDescription([
+        state_publisher,
         control_node,
         spawner,
         launch_testing.actions.ReadyToTest(),

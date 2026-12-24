@@ -19,8 +19,8 @@ setup(
     zip_safe=True,
     maintainer='Graham Clifford',
     maintainer_email='gclifford@u.northwestern.edu',
-    description='A package implementing computer vision with the\
-        Intel Realsense D435i Camera to recognize and find the 3D location of a human hand.',
+    description='Track a human hand (3D position and gesture) with an Intel RealSense camera '
+                'or a webcam and MediaPipe.',
     license='APLv2',
     tests_require=['pytest'],
     entry_points={

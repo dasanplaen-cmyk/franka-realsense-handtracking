@@ -12,9 +12,7 @@ controller_manager:
     cartesian_impedance_twist_controller:
       type: cartesian_impedance_twist_controller/CartesianImpedanceTwistController
 
-franka_robot_state_broadcaster:
-  ros__parameters:
-    arm_id: fr3
+# robot_type of the franka_robot_state_broadcaster is set by teleop.launch.py (arm_id).
 
 # All the parameters are documented in
 # cartesian_impedance_twist_controller/config/cartesian_impedance_twist_controller.yaml

@@ -55,8 +55,8 @@ from std_msgs.msg import String
 
 from .hand_geometry import HandPositionEstimator, palm_center_px, sample_depth
 from .image_conversion import image_to_numpy, image_to_rgb, rgb_to_image
-from .overlay import draw_status
 from .mediapipehelper import MediaPipeRos
+from .overlay import draw_status
 
 
 class HandCV(Node):

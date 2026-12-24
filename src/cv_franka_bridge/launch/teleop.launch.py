@@ -16,6 +16,8 @@ Simulation with physics: see teleop_gazebo.launch.py.
 import os
 
 from ament_index_python.packages import get_package_share_directory
+from cv_franka_bridge.launch_utils import (
+    camera_arguments, GRIPPER_NAME, is_true, operator_nodes, rviz_node)
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
@@ -27,9 +29,6 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 import xacro
-
-from cv_franka_bridge.launch_utils import (
-    camera_arguments, is_true, operator_nodes, rviz_node)
 
 
 def launch_setup(context, *args, **kwargs):
@@ -61,7 +60,6 @@ def launch_setup(context, *args, **kwargs):
     if not ee_link:
         ee_link = arm_id + ('_hand_tcp' if load_gripper else '_link8')
     base_link = arm_id + '_link0'
-    gripper_name = arm_id + '_gripper'
 
     # ---------------------------------------------------------------- ros2_control
     controller_parameters = [
@@ -73,7 +71,7 @@ def launch_setup(context, *args, **kwargs):
             os.path.join(bridge_share, 'config', 'teleop_controllers_fake_hardware.yaml'))
     controller_parameters += [
         {'robot_description': robot_description},
-        {'arm_id': arm_id},
+        {'robot_type': arm_id},    # franka_robot_state_broadcaster
         {'load_gripper': load_gripper},
         {'base_link': base_link},
         {'ee_link': ee_link},
@@ -100,7 +98,7 @@ def launch_setup(context, *args, **kwargs):
             executable='joint_state_publisher',
             name='joint_state_publisher',
             parameters=[{
-                'source_list': ['franka/joint_states', gripper_name + '/joint_states'],
+                'source_list': ['franka/joint_states', GRIPPER_NAME + '/joint_states'],
                 'rate': 30,
             }],
         ),
@@ -133,7 +131,8 @@ def launch_setup(context, *args, **kwargs):
                 launch_arguments={
                     'robot_ip': robot_ip,
                     'use_fake_hardware': 'false',
-                    'arm_id': arm_id,
+                    'robot_type': arm_id,
+                    'namespace': '',
                 }.items(),
             ))
 

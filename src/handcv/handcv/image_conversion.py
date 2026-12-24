@@ -21,6 +21,15 @@ _ENCODINGS = {
     '32FC1': (np.float32, 1),
 }
 
+# Packed YUV 4:2:2 encodings -> offsets of (Y0, Y1, U, V) in each group of 4 bytes.
+# In ROS the deprecated name 'yuv422' means UYVY, not YUYV.
+_YUV422_ORDER = {
+    'yuyv': (0, 2, 1, 3),
+    'yuv422_yuy2': (0, 2, 1, 3),
+    'uyvy': (1, 3, 0, 2),
+    'yuv422': (1, 3, 0, 2),
+}
+
 
 def image_to_numpy(msg):
     """
@@ -30,8 +39,8 @@ def image_to_numpy(msg):
     (height, width, channels) otherwise. Raises ValueError for unknown encodings.
     """
     encoding = msg.encoding
-    if encoding in ('yuv422', 'yuv422_yuy2', 'yuyv'):
-        return _yuyv_to_rgb(msg)
+    if encoding in _YUV422_ORDER:
+        return _yuv422_to_rgb(msg)
     if encoding not in _ENCODINGS:
         raise ValueError(f"unsupported image encoding '{encoding}'")
     dtype, channels = _ENCODINGS[encoding]
@@ -76,14 +85,15 @@ def rgb_to_image(array, header=None):
     return msg
 
 
-def _yuyv_to_rgb(msg):
-    """Convert a YUYV (yuv422) image, the default format of many USB cameras, to RGB."""
+def _yuv422_to_rgb(msg):
+    """Convert a packed YUV 4:2:2 image, the default format of many USB cameras, to RGB."""
+    y0, y1, u_offset, v_offset = _YUV422_ORDER[msg.encoding]
     data = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.step)
     data = data[:, :msg.width * 2].reshape(msg.height, msg.width // 2, 4).astype(np.float32)
     y = np.empty((msg.height, msg.width), dtype=np.float32)
-    y[:, 0::2] = data[:, :, 0]
-    y[:, 1::2] = data[:, :, 2]
-    u = np.repeat(data[:, :, 1], 2, axis=1) - 128.0
-    v = np.repeat(data[:, :, 3], 2, axis=1) - 128.0
+    y[:, 0::2] = data[:, :, y0]
+    y[:, 1::2] = data[:, :, y1]
+    u = np.repeat(data[:, :, u_offset], 2, axis=1) - 128.0
+    v = np.repeat(data[:, :, v_offset], 2, axis=1) - 128.0
     rgb = np.stack([y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u], axis=2)
     return np.clip(rgb, 0.0, 255.0).astype(np.uint8)

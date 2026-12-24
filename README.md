@@ -24,7 +24,7 @@ Adapted from [gjcliff/FrankaTeleop](https://github.com/gjcliff/FrankaTeleop).
 
 ## Installation
 
-1. Install [franka_ros2](https://github.com/frankaemika/franka_ros2) (tested with **v2.2.0** + `franka_description` 1.3.0, which use the `arm_id` argument) and the [realsense-ros](https://github.com/IntelRealSense/realsense-ros/tree/ros2-development) camera driver.
+1. Install [franka_ros2](https://github.com/frankaemika/franka_ros2) (`jazzy` branch, tested with **v3.6.1** + `franka_description` 2.9.0) and the [realsense-ros](https://github.com/IntelRealSense/realsense-ros/tree/ros2-development) camera driver.
 2. MediaPipe:
    ```sh
    pip install mediapipe
@@ -39,7 +39,7 @@ Adapted from [gjcliff/FrankaTeleop](https://github.com/gjcliff/FrankaTeleop).
    source install/setup.bash
    ```
 
-The controller only depends on `ros2_control`, KDL and Eigen (not on libfranka), so it builds against any version of `franka_ros2`.
+The controller only depends on `ros2_control`, KDL and Eigen (not on libfranka), so it does not depend on the version of `franka_ros2`. The launch files do: they use the packages and arguments of its `jazzy` branch.
 
 ## Usage
 
@@ -68,7 +68,12 @@ Here the controller runs in **torque mode, as on the real robot**: Franka's Gaze
 
 Requirements: `franka_ros2` (`jazzy` branch) built with `franka_gazebo_bringup`, `franka_gazebo_hardware` and `gz_ros2_control` (all in its `dependency.repos`), and Gazebo Harmonic (`gz sim`). `ros_gz` is **not** needed: Gazebo is started directly and the robot is spawned with Gazebo's `create` service.
 
-Arguments: `camera_type` (see [Camera](#camera-stereo-x-y-z-or-normal-x-y)), `gz_gui:=false` (no Gazebo window), `scene`, `use_camera`, `use_teleop`, `use_rviz`, `load_gripper`, `controllers_file` (gains, default `cv_franka_bridge/config/teleop_controllers_gazebo.yaml`).
+Arguments: `camera_type` (see [Camera](#camera-stereo-x-y-z-or-normal-x-y)), `gz_gui:=false` (no Gazebo window), `scene`, `use_camera`, `use_teleop`, `use_rviz`, `load_gripper`, `arm_id`, `ee_link`, `controllers_file` (gains, default `cv_franka_bridge/config/teleop_controllers_gazebo.yaml`).
+
+Limits of the simulation:
+
+- `arm_id`: `fr3` and `fp3` work; Gazebo rejects the `fer` model of `franka_description` (invalid inertia of `fer_link4`). The RViz simulation works with the three of them.
+- `load_gripper:=false`: the bare last link has almost no inertia, so the launch file limits `damping_ratio.rotation` to 0.1; with the usual 0.7 joint 7 vibrates and shakes the arm.
 
 Test the controller in Gazebo without a camera:
 
@@ -80,7 +85,7 @@ ros2 topic pub -r 50 /cartesian_impedance_twist_controller/cmd_twist geometry_ms
 
 RViz opens with the fixed frame `fr3_link0`: the RViz configuration of `franka_description` uses `base`, a link that does not exist in the Gazebo URDF (its root is `world`), and with it RViz cannot transform anything and does not draw the robot.
 
-Details: the robot is generated from `franka_gazebo_bringup/urdf/franka_arm.gazebo.xacro` (in Jazzy, `franka_description` no longer contains the ros2_control/Gazebo blocks). That xacro hardcodes the controller YAML of the Gazebo plugin in the URDF (`franka_gazebo_bringup/config/franka_gazebo_controllers.yaml`); the launch file replaces it with `controllers_file` in the generated URDF, without modifying `franka_ros2`. The `joint_state_broadcaster` (inside Gazebo) stamps its messages with simulation time; `joint_state_publisher` republishes them on `/joint_states` with the system time, so RViz and TF work without a `/clock` bridge.
+Details: the robot is generated from `franka_gazebo_bringup/urdf/franka_arm.gazebo.xacro` (in Jazzy, `franka_description` no longer contains the ros2_control/Gazebo blocks). That xacro hardcodes the controller YAML of the Gazebo plugin in the URDF (`franka_gazebo_bringup/config/franka_gazebo_controllers.yaml`); the launch file replaces it in the generated URDF with a copy of `controllers_file` adapted to `arm_id`, `load_gripper` and `ee_link`, without modifying `franka_ros2`. The generated URDF and YAML are `/tmp/<arm_id>_teleop_gazebo.{urdf,yaml}`, so run only one Gazebo teleoperation at a time. The `joint_state_broadcaster` (inside Gazebo) stamps its messages with simulation time; `joint_state_publisher` republishes them on `/joint_states` with the system time, so RViz and TF work without a `/clock` bridge.
 
 > If Gazebo prints `Failed to load system plugin [gz_ros2_control-system]` or `libpinocchio_*.so.3.x: cannot open shared object file`, apt upgraded `ros-jazzy-pinocchio` after `franka_ros2` was built. Rebuild it: `cd ~/franka_ros2_ws && colcon build --symlink-install --packages-above libfranka`. (The same problem also breaks `franka_hardware`, used for the real robot.)
 
@@ -121,6 +126,8 @@ Each gesture has to be **held for 1 s** to trigger (`gesture_hold_time` in `tele
 - **Thumb down (Thumb_Down)** – Stops following until the next thumb up.
 - **Closed fist (Closed_Fist)** – Closes the gripper.
 - **Open palm (Open_Palm)** – Opens the gripper.
+
+Lower the thumb into a relaxed hand: a fist or an open palm that is held for 1 s also moves the gripper.
 
 If the hand leaves the frame the robot stops and holds its position (`HOLD`); when the hand comes back it continues without jumping. The state is published on `/teleop_state` (`DISARMED`, `CLUTCH`, `TRACKING`, `HOLD`) and, in more detail, on `/teleop_status` (`hand_interfaces/TeleopStatus`: state, moving/stopped, held gesture, the action it will trigger and its progress, gripper).
 
@@ -207,13 +214,13 @@ Every 10 s the node prints the frame rate and the processing time. `/cv_image` (
 
 The hand velocity term removes the lag of a pure proportional control; dead bands keep noise from moving the robot. All parameters (gains, scale, axes, workspace box, gripper) are commented in `cv_franka_bridge/config/teleop.yaml`.
 
-On the real robot the gripper uses the `fr3_gripper/grasp` and `fr3_gripper/move` actions of `franka_gripper` (parameter `gripper_namespace`).
+On the real robot the gripper uses the `/franka_gripper/grasp` and `/franka_gripper/move` actions of `franka_gripper` (parameter `gripper_namespace`).
 
 ## First run on the real robot
 
 The controller commands **torque** directly. It has been tested in simulation and in `ros2_control` with simulated hardware, **but not on a physical FR3**; the first time, go step by step and keep the emergency stop at hand:
 
-1. Move the robot to a comfortable posture (for example `ros2 launch franka_bringup move_to_start_example_controller.launch.py robot_ip:=<ip> arm_id:=fr3`) and stop that launch before continuing.
+1. Move the robot to a comfortable posture (for example `ros2 launch franka_bringup example.launch.py controller_names:=move_to_start_example_controller`, with your `robot_ip` in `franka_bringup/config/franka.config.yaml`) and stop that launch before continuing.
 2. Start only the controller: `ros2 launch cv_franka_bridge teleop.launch.py use_fake_hardware:=false robot_ip:=<ip> use_camera:=false use_teleop:=false`. The robot must stay still; push it by hand: it should give way like a spring and come back.
 3. Send a small twist with `ros2 topic pub` (see above, 0.02–0.05 m/s) and check the direction, and that it stops when the command stops.
 4. If it vibrates, lower `damping_ratio.rotation` (or the stiffness). If it follows the reference with too much error, raise the stiffness gradually.
@@ -230,4 +237,3 @@ colcon test --packages-select cartesian_impedance_twist_controller && colcon tes
 ```
 
 The controller tests include a closed-loop dynamic simulation of the FR3 (twist tracking, watchdog, blocked robot, compliance to external forces, joint limits) and a test that loads the plugin in a real `controller_manager` with simulated hardware.
-# franka-realsense-handtracking

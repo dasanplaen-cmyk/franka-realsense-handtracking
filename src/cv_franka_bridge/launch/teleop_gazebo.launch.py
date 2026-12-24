@@ -37,6 +37,8 @@ import shutil
 import tempfile
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
+from cv_franka_bridge.launch_utils import (
+    adapt_controllers_file, camera_arguments, GRIPPER_NAME, is_true, operator_nodes, rviz_node)
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
@@ -48,9 +50,6 @@ from launch.actions import (
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 import xacro
-
-from cv_franka_bridge.launch_utils import (
-    camera_arguments, is_true, operator_nodes, rviz_node)
 
 
 def gazebo_commands():
@@ -113,6 +112,17 @@ def launch_setup(context, *args, **kwargs):
     world, world_name, robot_z = scenes[scene]
     gazebo, gz_tool, gz_msgs = gazebo_commands()
 
+    # Controlled frame: the tool centre point of the hand, or the flange without it.
+    ee_link = LaunchConfiguration('ee_link').perform(context)
+    if not ee_link:
+        ee_link = arm_id + ('_hand_tcp' if load_gripper else '_link8')
+    base_link = arm_id + '_link0'
+    # Fixed names for the generated files keep /tmp clean.
+    urdf_path = os.path.join(tempfile.gettempdir(), f'{arm_id}_teleop_gazebo.urdf')
+    controllers_path = os.path.join(tempfile.gettempdir(), f'{arm_id}_teleop_gazebo.yaml')
+    adapt_controllers_file(
+        controllers_file, controllers_path, arm_id, base_link, ee_link, load_gripper)
+
     # ------------------------------------------------------------------ robot model
     description_share = get_package_share_directory('franka_description')
     robot_description = xacro.process_file(
@@ -127,7 +137,7 @@ def launch_setup(context, *args, **kwargs):
             'xyz': f'0 0 {robot_z}',
         }).toprettyxml(indent='  ')
     robot_description, replaced = re.subn(
-        r'<parameters>[^<]*</parameters>', f'<parameters>{controllers_file}</parameters>',
+        r'<parameters>[^<]*</parameters>', f'<parameters>{controllers_path}</parameters>',
         robot_description, count=1)
     if replaced != 1:
         raise RuntimeError(
@@ -135,16 +145,9 @@ def launch_setup(context, *args, **kwargs):
             'franka_description built with Gazebo support?')
     if load_gripper:
         robot_description = actuate_second_finger(robot_description, arm_id)
-    # Gazebo inserts the robot from a file. A fixed name keeps /tmp clean.
-    urdf_path = os.path.join(tempfile.gettempdir(), f'{arm_id}_teleop_gazebo.urdf')
+    # Gazebo inserts the robot from a file.
     with open(urdf_path, 'w') as urdf_file:
         urdf_file.write(robot_description)
-
-    ee_link = LaunchConfiguration('ee_link').perform(context)
-    if not ee_link:
-        ee_link = arm_id + ('_hand_tcp' if load_gripper else '_link8')
-    base_link = arm_id + '_link0'
-    gripper_name = arm_id + '_gripper'
 
     # ------------------------------------------------------------------ simulator
     # Meshes are referenced as package://franka_description/..., the Gazebo plugin
@@ -192,7 +195,7 @@ def launch_setup(context, *args, **kwargs):
             name='joint_state_publisher',
             parameters=[{
                 'source_list': ['joint_state_broadcaster/joint_states',
-                                gripper_name + '/joint_states'],
+                                GRIPPER_NAME + '/joint_states'],
                 'rate': 100,
             }],
         ),
@@ -233,7 +236,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'arm_id', default_value='fr3',
-            description='ID of the type of arm used. Supported values: fer, fr3, fp3'),
+            description='ID of the type of arm used. Supported values: fr3, fp3'),
         DeclareLaunchArgument(
             'load_gripper', default_value='true',
             description='Use the Franka Hand as end effector.'),

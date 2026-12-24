@@ -47,7 +47,7 @@ cv_franka_bridge:
 
     # --- Gripper ----------------------------------------------------------------
     gripper_mode: franka             # franka | fake (animate in RViz) | topic (Gazebo) | none
-    gripper_namespace: fr3_gripper   # action servers <namespace>/grasp and <namespace>/move
+    gripper_namespace: franka_gripper   # action servers <namespace>/grasp and <namespace>/move
     gripper_open_width: 0.08         # [m]
     gripper_open_speed: 0.1          # [m/s]
     grasp_width: 0.03                # [m] expected object size ...

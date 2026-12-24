@@ -93,9 +93,10 @@ class VelocityEstimator:
         position = np.asarray(position, dtype=float)
         if self._position is not None:
             dt = t - self._time
-            if dt <= 0.0:
+            if -self.max_dt <= dt <= 0.0:
                 return self.velocity
-            if dt > self.max_dt:
+            if abs(dt) > self.max_dt:
+                # A gap, or a clock that was set back: start over from this sample.
                 self.velocity = np.zeros(3)
             else:
                 raw = (position - self._position) / dt
