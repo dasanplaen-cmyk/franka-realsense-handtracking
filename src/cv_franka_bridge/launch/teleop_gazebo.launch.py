@@ -2,28 +2,30 @@
 Hand teleoperation of the Franka FR3 in Gazebo (with physics).
 
 The cartesian_impedance_twist_controller runs in torque mode, exactly as on the real
-robot: the Franka Gazebo plugin (franka_ign_ros2_control) compensates gravity like
-the Franka controller does, and the controller adds the Cartesian impedance.
+robot: the Franka Gazebo hardware (franka_gazebo_hardware/FrankaGazeboHardwareInterface,
+loaded by gz_ros2_control) compensates gravity like the Franka controller does, and the
+controller adds the Cartesian impedance.
 Scenes (argument `scene`):
   + table (default) - the robot on a table with a red, a green and a blue cube
                       (worlds/table_cubes.sdf). The table surface is z = 0 in the
                       robot base frame.
   + empty           - the robot on the floor of an empty world.
 
-The gripper closes / opens by applying a force to both fingers. This needs
-franka_ign_ros2_control with the fix of the gravity term of the finger joints.
+The gripper closes / opens by applying a force to both fingers.
 
   ros2 launch cv_franka_bridge teleop_gazebo.launch.py
   ros2 launch cv_franka_bridge teleop_gazebo.launch.py use_camera:=false use_teleop:=false
   ros2 launch cv_franka_bridge teleop_gazebo.launch.py gz_gui:=false        # headless
 
-Requires franka_ros2 with franka_gazebo (franka_ign_ros2_control) and Gazebo Fortress
-(`ign gazebo`). ros_gz is not needed: Gazebo is started directly and the robot is
-inserted with Gazebo's own `create` service.
+Requires franka_ros2 (jazzy branch: franka_gazebo_bringup, franka_gazebo_hardware,
+gz_ros2_control) and Gazebo Harmonic (`gz sim`). ros_gz is not needed: Gazebo is started
+directly and the robot is inserted with Gazebo's own `create` service.
 
 Details:
-- franka_description hard-codes the controller parameter file of the Gazebo plugin
-  (franka_gazebo_bringup/config/franka_gazebo_controllers.yaml). This launch file
+- The robot is built from franka_gazebo_bringup/urdf/franka_arm.gazebo.xacro (since
+  franka_ros2 for Jazzy, franka_description no longer contains the ros2_control / Gazebo
+  blocks). That xacro hard-codes the controller parameter file of the Gazebo plugin
+  (franka_gazebo_bringup/config/franka_gazebo_controllers.yaml); this launch file
   replaces it in the generated URDF with `controllers_file`.
 - The joint_state_broadcaster runs inside Gazebo and stamps with the simulation
   time. It publishes on a local topic and joint_state_publisher re-publishes
@@ -35,6 +37,8 @@ import shutil
 import tempfile
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
+from cv_franka_bridge.launch_utils import (
+    adapt_controllers_file, camera_arguments, GRIPPER_NAME, is_true, operator_nodes, rviz_node)
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
@@ -46,9 +50,6 @@ from launch.actions import (
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 import xacro
-
-from cv_franka_bridge.launch_utils import (
-    camera_arguments, is_true, operator_nodes, rviz_node)
 
 
 def gazebo_commands():
@@ -64,17 +65,20 @@ def actuate_second_finger(urdf, arm_id):
     """
     Add the second finger to the ros2_control block of the URDF.
 
-    The second finger of the Franka Hand mimics the first one, but Gazebo Fortress
-    ignores <mimic>: left alone it would slide freely and nothing could be grasped.
-    Declaring it in ros2_control lets the gripper controller push both fingers.
+    The second finger of the Franka Hand mimics the first one, but the <mimic> tag is
+    not enforced on effort-driven joints in Gazebo: left alone the finger would slide
+    freely and nothing could be grasped. Declaring it in ros2_control lets the gripper
+    controller push both fingers.
     """
     first = f'<joint name="{arm_id}_finger_joint1">'
-    second = f'<joint name="{arm_id}_finger_joint2">'
+    second = f'<joint name="{arm_id}_finger_joint2"'
     control = re.search(r'<ros2_control\b.*?</ros2_control>', urdf, flags=re.DOTALL)
     if control is None or first not in control.group(0) or second in control.group(0):
         return urdf
+    # mimic="false": since ros2_control for Jazzy, a joint with <mimic> in the URDF
+    # cannot have command interfaces unless its mimic behaviour is disabled here.
     block = (
-        f'\n    {second}\n'
+        f'\n    {second} mimic="false">\n'
         '      <command_interface name="effort"/>\n'
         '      <state_interface name="position">\n'
         '        <param name="initial_value">0.0</param>\n'
@@ -108,20 +112,32 @@ def launch_setup(context, *args, **kwargs):
     world, world_name, robot_z = scenes[scene]
     gazebo, gz_tool, gz_msgs = gazebo_commands()
 
+    # Controlled frame: the tool centre point of the hand, or the flange without it.
+    ee_link = LaunchConfiguration('ee_link').perform(context)
+    if not ee_link:
+        ee_link = arm_id + ('_hand_tcp' if load_gripper else '_link8')
+    base_link = arm_id + '_link0'
+    # Fixed names for the generated files keep /tmp clean.
+    urdf_path = os.path.join(tempfile.gettempdir(), f'{arm_id}_teleop_gazebo.urdf')
+    controllers_path = os.path.join(tempfile.gettempdir(), f'{arm_id}_teleop_gazebo.yaml')
+    adapt_controllers_file(
+        controllers_file, controllers_path, arm_id, base_link, ee_link, load_gripper)
+
     # ------------------------------------------------------------------ robot model
     description_share = get_package_share_directory('franka_description')
     robot_description = xacro.process_file(
-        os.path.join(description_share, 'robots', arm_id, arm_id + '.urdf.xacro'),
+        os.path.join(get_package_share_directory('franka_gazebo_bringup'),
+                     'urdf', 'franka_arm.gazebo.xacro'),
         mappings={
-            'ros2_control': 'true',
-            'arm_id': arm_id,
-            'robot_type': arm_id,     # name of the argument in newer franka_description
+            'robot_type': arm_id,
             'hand': 'true' if load_gripper else 'false',
-            'gazebo': 'true',
+            # Effort interfaces + gravity compensation in FrankaGazeboHardwareInterface.
             'gazebo_effort': 'true',
+            # The robot is fixed to the world link: its height goes in the model itself.
+            'xyz': f'0 0 {robot_z}',
         }).toprettyxml(indent='  ')
     robot_description, replaced = re.subn(
-        r'<parameters>[^<]*</parameters>', f'<parameters>{controllers_file}</parameters>',
+        r'<parameters>[^<]*</parameters>', f'<parameters>{controllers_path}</parameters>',
         robot_description, count=1)
     if replaced != 1:
         raise RuntimeError(
@@ -129,30 +145,22 @@ def launch_setup(context, *args, **kwargs):
             'franka_description built with Gazebo support?')
     if load_gripper:
         robot_description = actuate_second_finger(robot_description, arm_id)
-    # Gazebo inserts the robot from a file. A fixed name keeps /tmp clean.
-    urdf_path = os.path.join(tempfile.gettempdir(), f'{arm_id}_teleop_gazebo.urdf')
+    # Gazebo inserts the robot from a file.
     with open(urdf_path, 'w') as urdf_file:
         urdf_file.write(robot_description)
-
-    ee_link = LaunchConfiguration('ee_link').perform(context)
-    if not ee_link:
-        ee_link = arm_id + ('_hand_tcp' if load_gripper else '_link8')
-    base_link = arm_id + '_link0'
-    gripper_name = arm_id + '_gripper'
 
     # ------------------------------------------------------------------ simulator
     # Meshes are referenced as package://franka_description/..., the Gazebo plugin
     # library is found through the library path.
     resources = os.path.dirname(description_share)
+    plugin_lib = os.path.join(get_package_prefix('gz_ros2_control'), 'lib')
     actions = [
         prepend_path('IGN_GAZEBO_RESOURCE_PATH', resources),
         prepend_path('GZ_SIM_RESOURCE_PATH', resources),
         prepend_path('IGN_GAZEBO_SYSTEM_PLUGIN_PATH',
-                     os.path.join(get_package_prefix('franka_ign_ros2_control'), 'lib'),
-                     os.environ.get('LD_LIBRARY_PATH', '')),
+                     plugin_lib, os.environ.get('LD_LIBRARY_PATH', '')),
         prepend_path('GZ_SIM_SYSTEM_PLUGIN_PATH',
-                     os.path.join(get_package_prefix('franka_ign_ros2_control'), 'lib'),
-                     os.environ.get('LD_LIBRARY_PATH', '')),
+                     plugin_lib, os.environ.get('LD_LIBRARY_PATH', '')),
     ]
 
     gazebo_cmd = gazebo + ['-r', world]
@@ -161,8 +169,7 @@ def launch_setup(context, *args, **kwargs):
     actions.append(ExecuteProcess(cmd=gazebo_cmd, output='screen', on_exit=Shutdown()))
 
     # Insert the robot as soon as Gazebo answers.
-    request = (f'sdf_filename: "{urdf_path}", name: "{arm_id}", '
-               f'pose: {{position: {{z: {robot_z}}}}}')
+    request = f'sdf_filename: "{urdf_path}", name: "{arm_id}"'
     spawn_script = (
         f'for i in $(seq 1 120); do '
         f'{gz_tool} service -s /world/{world_name}/create '
@@ -188,7 +195,7 @@ def launch_setup(context, *args, **kwargs):
             name='joint_state_publisher',
             parameters=[{
                 'source_list': ['joint_state_broadcaster/joint_states',
-                                gripper_name + '/joint_states'],
+                                GRIPPER_NAME + '/joint_states'],
                 'rate': 100,
             }],
         ),
@@ -229,7 +236,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'arm_id', default_value='fr3',
-            description='ID of the type of arm used. Supported values: fer, fr3, fp3'),
+            description='ID of the type of arm used. Supported values: fr3, fp3'),
         DeclareLaunchArgument(
             'load_gripper', default_value='true',
             description='Use the Franka Hand as end effector.'),

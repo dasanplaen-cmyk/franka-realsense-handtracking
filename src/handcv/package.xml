@@ -3,11 +3,10 @@
 <package format="3">
   <name>handcv</name>
   <version>0.0.1</version>
-  <description>"A package implementing computer vision with the Intel Realsense D435i Camera to recognize and find the 3D location of a human hand."</description>
+  <description>Track a human hand (3D position and gesture) with an Intel RealSense camera or a webcam and MediaPipe.</description>
   <maintainer email="gclifford@u.northwestern.edu">Graham Clifford</maintainer>
   <license>APLv2</license>
 
-  <depend>mediapipelib</depend>
   <depend>hand_interfaces</depend>
 
   <exec_depend>rclpy</exec_depend>
@@ -15,9 +14,13 @@
   <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>std_msgs</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>python3-mediapipe-pip</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-opencv</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <exec_depend>realsense2_camera</exec_depend>
+  <exec_depend>usb_cam</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

@@ -16,6 +16,8 @@ Simulation with physics: see teleop_gazebo.launch.py.
 import os
 
 from ament_index_python.packages import get_package_share_directory
+from cv_franka_bridge.launch_utils import (
+    camera_arguments, GRIPPER_NAME, is_true, operator_nodes, rviz_node)
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
@@ -28,9 +30,6 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 import xacro
 
-from cv_franka_bridge.launch_utils import (
-    camera_arguments, is_true, operator_nodes, rviz_node)
-
 
 def launch_setup(context, *args, **kwargs):
     robot_ip = LaunchConfiguration('robot_ip').perform(context)
@@ -40,15 +39,16 @@ def launch_setup(context, *args, **kwargs):
     use_rviz = is_true(context, 'use_rviz')
 
     bridge_share = get_package_share_directory('cv_franka_bridge')
-    description_share = get_package_share_directory('franka_description')
 
     # ------------------------------------------------------------------ robot model
-    xacro_file = os.path.join(description_share, 'robots', arm_id, arm_id + '.urdf.xacro')
+    # Since franka_ros2 for Jazzy the ros2_control block (franka_hardware or mock
+    # components) lives in franka_bringup, not in franka_description.
+    xacro_file = os.path.join(
+        get_package_share_directory('franka_bringup'), 'urdf', 'franka_arm.urdf.xacro')
     robot_description = xacro.process_file(
         xacro_file,
         mappings={
-            'ros2_control': 'true',
-            'arm_id': arm_id,
+            'robot_type': arm_id,
             'robot_ip': robot_ip,
             'hand': 'true' if load_gripper else 'false',
             'use_fake_hardware': 'true' if use_fake_hardware else 'false',
@@ -60,7 +60,6 @@ def launch_setup(context, *args, **kwargs):
     if not ee_link:
         ee_link = arm_id + ('_hand_tcp' if load_gripper else '_link8')
     base_link = arm_id + '_link0'
-    gripper_name = arm_id + '_gripper'
 
     # ---------------------------------------------------------------- ros2_control
     controller_parameters = [
@@ -72,7 +71,7 @@ def launch_setup(context, *args, **kwargs):
             os.path.join(bridge_share, 'config', 'teleop_controllers_fake_hardware.yaml'))
     controller_parameters += [
         {'robot_description': robot_description},
-        {'arm_id': arm_id},
+        {'robot_type': arm_id},    # franka_robot_state_broadcaster
         {'load_gripper': load_gripper},
         {'base_link': base_link},
         {'ee_link': ee_link},
@@ -99,7 +98,7 @@ def launch_setup(context, *args, **kwargs):
             executable='joint_state_publisher',
             name='joint_state_publisher',
             parameters=[{
-                'source_list': ['franka/joint_states', gripper_name + '/joint_states'],
+                'source_list': ['franka/joint_states', GRIPPER_NAME + '/joint_states'],
                 'rate': 30,
             }],
         ),
@@ -132,7 +131,8 @@ def launch_setup(context, *args, **kwargs):
                 launch_arguments={
                     'robot_ip': robot_ip,
                     'use_fake_hardware': 'false',
-                    'arm_id': arm_id,
+                    'robot_type': arm_id,
+                    'namespace': '',
                 }.items(),
             ))
 

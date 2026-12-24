@@ -1,8 +1,8 @@
 # ros2_control configuration used by teleop_gazebo.launch.py.
 #
-# In Gazebo the controller manager runs inside the simulator (franka_ign_ros2_control
-# plugin). teleop_gazebo.launch.py points the plugin to this file instead of the one
-# hard-coded in franka_description (franka_gazebo_bringup/config/...).
+# In Gazebo the controller manager runs inside the simulator (gz_ros2_control plugin
+# with franka_gazebo_hardware). teleop_gazebo.launch.py points the plugin to this file
+# instead of the one hard-coded in franka_gazebo_bringup/urdf/franka_arm.gazebo.xacro.
 #
 # Like the real robot, the Franka Gazebo plugin compensates gravity itself, so the
 # controller runs in torque mode exactly as on the real FR3.
@@ -17,12 +17,13 @@ controller_manager:
       type: cartesian_impedance_twist_controller/CartesianImpedanceTwistController
 
     # Franka Hand: force on both fingers (the bridge sends +force to open, -force to
-    # close). Needs franka_ign_ros2_control with the fix of the gravity term of the
-    # finger joints (see the README). teleop_gazebo.launch.py adds the second finger
-    # to ros2_control because Gazebo ignores the <mimic> tag.
+    # close). teleop_gazebo.launch.py adds the second finger to ros2_control (with
+    # mimic="false") because <mimic> is not enforced on effort-driven joints.
     gripper_effort_controller:
       type: effort_controllers/JointGroupEffortController
 
+# The joints, and base_link / ee_link below, are replaced by teleop_gazebo.launch.py
+# according to its arguments arm_id, load_gripper and ee_link.
 gripper_effort_controller:
   ros__parameters:
     joints:

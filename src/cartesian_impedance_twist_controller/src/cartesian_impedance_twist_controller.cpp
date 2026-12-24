@@ -19,6 +19,7 @@
 #include <cmath>
 #include <exception>
 #include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -77,6 +78,19 @@ std::vector<double> asNumberArray(const rclcpp::Parameter & parameter)
     return std::vector<double>(values.begin(), values.end());
   }
   return parameter.as_double_array();
+}
+
+/// get_optional() replaced get_value() in ros2_control: use whichever exists. NaN = no value.
+template<typename Interface>
+auto readValue(const Interface & interface, int) -> decltype(interface.get_optional(), double())
+{
+  return interface.get_optional().value_or(std::numeric_limits<double>::quiet_NaN());
+}
+
+template<typename Interface>
+double readValue(const Interface & interface, long)  // NOLINT(runtime/int)
+{
+  return interface.get_value();
 }
 
 template<typename Container>
@@ -415,6 +429,13 @@ controller_interface::CallbackReturn CartesianImpedanceTwistController::on_confi
     if (joint_torque.size() == static_cast<std::size_t>(kNumJoints)) {
       for (int i = 0; i < kNumJoints; ++i) {
         max_joint_torque[i] = joint_torque[i];
+        // Written so that NaN is rejected too.
+        if (!(joint_torque[i] <= model.effortLimits()[i])) {
+          RCLCPP_ERROR(
+            node->get_logger(), "limits.joint_torque[%d] = %.1f Nm exceeds the limit of the "
+            "robot (%.1f Nm)", i, joint_torque[i], model.effortLimits()[i]);
+          return controller_interface::CallbackReturn::ERROR;
+        }
       }
     } else if (joint_torque.empty()) {
       const double scale = asNumber(get("limits.joint_torque_scale"));
@@ -593,8 +614,8 @@ void CartesianImpedanceTwistController::twistCallback(
 bool CartesianImpedanceTwistController::readJointStates()
 {
   for (int i = 0; i < kNumJoints; ++i) {
-    q_[i] = state_interfaces_[2 * i].get_value();
-    dq_[i] = state_interfaces_[2 * i + 1].get_value();
+    q_[i] = readValue(state_interfaces_[2 * i], 0);
+    dq_[i] = readValue(state_interfaces_[2 * i + 1], 0);
   }
   return q_.allFinite() && dq_.allFinite();
 }

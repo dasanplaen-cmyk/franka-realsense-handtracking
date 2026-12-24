@@ -1,6 +1,20 @@
 # Franka Hand Tracking
 
-Teleoperation of the **Franka FR3** robot with your hand, using an **Intel RealSense** camera, **MediaPipe** and **ROS 2 Humble**.
+Teleoperation of the **Franka FR3** robot with your hand, using an **Intel RealSense** camera (or a normal webcam), **MediaPipe** and **ROS 2**.
+
+> **Only tested in simulation.** The controller and the latest changes ran in Gazebo, in RViz and with simulated hardware, **not on a physical FR3**. Read [First run on the real robot](#first-run-on-the-real-robot) before using one.
+
+## Which ROS 2 version?
+
+| ROS 2 | Ubuntu | Gazebo | Which code to use |
+|---|---|---|---|
+| **Jazzy** | 24.04 | Harmonic | `main`: this README. Latest changes built and tested here |
+| **Humble** | 22.04 | Fortress | The [last Humble version](https://github.com/dasanplaen-cmyk/franka-realsense-handtracking/tree/fc4e3a9) (commit `fc4e3a9`), with its own README. See [Humble](#humble-ubuntu-2204) |
+| Others (Kilted, Rolling...) | - | - | Not tested |
+
+`main` does not work on Humble because Franka reorganised its packages (`franka_ros2`, `franka_description`) for Jazzy, and the launch files use the new ones. Not sure which version you have? `ls /opt/ros` prints it.
+
+You do not need the robot or the RealSense to try it: start with the [simulation in RViz](#simulation-in-rviz-no-robot) and `camera_type:=mono`.
 
 The camera detects the hand (3D position and gesture). The hand position is turned into **Cartesian velocity commands (twists)** for a **Cartesian impedance controller** running in `ros2_control` on the torque interface of `franka_ros2`. There is no inverse kinematics and no MoveIt: the robot behaves as if its end effector were attached by a spring-damper to a reference pose that moves with the hand.
 
@@ -24,22 +38,59 @@ Adapted from [gjcliff/FrankaTeleop](https://github.com/gjcliff/FrankaTeleop).
 
 ## Installation
 
-1. Install [franka_ros2](https://github.com/frankaemika/franka_ros2) (tested with **v2.2.0** + `franka_description` 1.3.0, which use the `arm_id` argument) and the [realsense-ros](https://github.com/IntelRealSense/realsense-ros/tree/ros2-development) camera driver.
-2. MediaPipe:
+### Jazzy (Ubuntu 24.04)
+
+Install ROS 2 with the [official guide](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html) if you do not have it yet. Then:
+
+1. Install [franka_ros2](https://github.com/frankaemika/franka_ros2) (`jazzy` branch, tested with **v3.6.1** + `franka_description` 2.9.0) following its README. The rest of this guide expects its workspace in `~/franka_ros2_ws`.
+2. Install the camera drivers ([RealSense](https://github.com/IntelRealSense/realsense-ros/tree/ros2-development) and normal webcam):
    ```sh
-   pip install mediapipe
+   sudo apt install ros-jazzy-realsense2-camera ros-jazzy-usb-cam
    ```
-   `handcv` does not use `cv_bridge`, so it works with NumPy 2 and OpenCV 5.
-3. Clone and build, with the `franka_ros2` workspace sourced:
+3. Install MediaPipe:
    ```sh
+   PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install --user mediapipe
+   ```
+   Ubuntu 24.04 refuses to install Python packages with `pip` without that variable. It goes to your user folder (`~/.local`), not to the system. `handcv` does not use `cv_bridge`, so it works with NumPy 2 and OpenCV 5.
+4. Clone and build, with the `franka_ros2` workspace sourced:
+   ```sh
+   source /opt/ros/jazzy/setup.bash
    source ~/franka_ros2_ws/install/setup.bash
-   git clone https://github.com/Bravo-Robots/franka-realsense-handtracking.git
-   cd franka-realsense-handtracking
+   git clone https://github.com/dasanplaen-cmyk/franka-realsense-handtracking.git ~/franka-realsense-handtracking
+   cd ~/franka-realsense-handtracking
    colcon build --symlink-install
    source install/setup.bash
    ```
 
-The controller only depends on `ros2_control`, KDL and Eigen (not on libfranka), so it builds against any version of `franka_ros2`.
+Every new terminal needs the three `source` lines: ROS, `franka_ros2` and this repo.
+
+### Humble (Ubuntu 22.04)
+
+Use the last version written for Humble. It needs `franka_ros2` **v2.2.0** and `franka_description` 1.3.0, and does not have the later fixes (gripper requests, `arm_id` and `load_gripper` in Gazebo):
+
+```sh
+source /opt/ros/humble/setup.bash
+source ~/franka_ros2_ws/install/setup.bash
+git clone https://github.com/dasanplaen-cmyk/franka-realsense-handtracking.git ~/franka-realsense-handtracking
+cd ~/franka-realsense-handtracking
+git checkout fc4e3a9
+colcon build --symlink-install
+source install/setup.bash
+```
+
+Then follow [the README of that version](https://github.com/dasanplaen-cmyk/franka-realsense-handtracking/blob/fc4e3a9/README.md), not this one: it explains a patch that the gripper needs in Gazebo.
+
+### Common problems
+
+| Symptom | Fix |
+|---|---|
+| `ros2: command not found` or `Package 'cv_franka_bridge' not found` | One of the three `source` lines is missing in this terminal |
+| `package 'franka_bringup' not found` | `source ~/franka_ros2_ws/install/setup.bash`, then source this repo again |
+| `error: externally-managed-environment` | Use the `pip` command of step 3, with its variable |
+| `No module named 'mediapipe'` when launching | MediaPipe was installed inside a virtual environment: `deactivate` and install it again with step 3 |
+| Errors after changing ROS version | Delete `build`, `install` and `log`, and build again |
+
+The controller only depends on `ros2_control`, KDL and Eigen (not on libfranka), so it does not depend on the version of `franka_ros2`. The launch files do: they use the packages and arguments of its `jazzy` branch.
 
 ## Usage
 
@@ -57,30 +108,23 @@ Simulated hardware (`mock_components`) has no dynamics, so the controller follow
 ros2 launch cv_franka_bridge teleop_gazebo.launch.py
 ```
 
-Here the controller runs in **torque mode, as on the real robot**: Franka's Gazebo plugin (`franka_ign_ros2_control`) compensates gravity like the Franka controller does, and our controller adds the impedance. It is the closest test to the real robot (compliance, gain stability, blocked robot...). The gripper opens and closes by applying a force to both fingers, so it can grasp objects.
+Here the controller runs in **torque mode, as on the real robot**: Franka's Gazebo hardware (`franka_gazebo_hardware/FrankaGazeboHardwareInterface`, loaded by `gz_ros2_control`) compensates gravity like the Franka controller does, and our controller adds the impedance. It is the closest test to the real robot (compliance, gain stability, blocked robot...). The gripper opens and closes by applying a force to both fingers, so it can grasp objects.
 
 **Scene** (`scene`):
 
 - `table` (default): the FR3 on a table with a red, a green and a blue cube (4.5 cm, 50 g) with physics (`cv_franka_bridge/worlds/table_cubes.sdf`). The table surface is z = 0 in the robot base frame and the cubes are in front of the robot at x = 0.5 m, y = −0.15 / 0 / 0.15 m. In this scene the workspace goes down to the table so the cubes can be picked up.
 - `empty`: the robot on the ground of an empty world.
 
-**Gripper requirement:** `franka_ign_ros2_control` 2.2.0 has a bug: it adds to the fingers a gravity term read outside its 7-element array (`ign_system.cpp`, `joint_efforts[i]` with `i` ≥ 7), so the fingers open by themselves or do not respond. Patch it and rebuild:
+**Second finger:** the second finger of the Franka Hand has a `<mimic>` tag, which is not enforced on effort-driven joints. The launch file adds that joint to the `ros2_control` block of the generated URDF with `mimic="false"` (required by ros2_control in Jazzy for a mimic joint with command interfaces), so the gripper controller (`gripper_effort_controller`) drives both fingers.
 
-```cpp
-// franka_gazebo/franka_ign_ros2_control/src/ign_system.cpp, IgnitionSystem::write()
-if (i < joint_efforts.size()) {
-  jointEffortCmd->Data()[0] += joint_efforts[i];
-}
-```
-```sh
-cd ~/franka_ros2_ws && colcon build --symlink-install --packages-select franka_ign_ros2_control
-```
+Requirements: `franka_ros2` (`jazzy` branch) built with `franka_gazebo_bringup`, `franka_gazebo_hardware` and `gz_ros2_control` (all in its `dependency.repos`), and Gazebo Harmonic (`gz sim`). `ros_gz` is **not** needed: Gazebo is started directly and the robot is spawned with Gazebo's `create` service.
 
-In addition, Gazebo Fortress ignores the `<mimic>` tag of the second finger; the launch file adds that joint to the `ros2_control` block of the generated URDF so the gripper controller (`gripper_effort_controller`) drives both fingers.
+Arguments: `camera_type` (see [Camera](#camera-stereo-x-y-z-or-normal-x-y)), `gz_gui:=false` (no Gazebo window), `scene`, `use_camera`, `use_teleop`, `use_rviz`, `load_gripper`, `arm_id`, `ee_link`, `controllers_file` (gains, default `cv_franka_bridge/config/teleop_controllers_gazebo.yaml`).
 
-Requirements: `franka_ros2` built with `franka_gazebo`, and Gazebo Fortress (`ign gazebo`). `ros_gz` is **not** needed: Gazebo is started directly and the robot is spawned with Gazebo's `create` service.
+Limits of the simulation:
 
-Arguments: `camera_type` (see [Camera](#camera-stereo-x-y-z-or-normal-x-y)), `gz_gui:=false` (no Gazebo window), `scene`, `use_camera`, `use_teleop`, `use_rviz`, `load_gripper`, `controllers_file` (gains, default `cv_franka_bridge/config/teleop_controllers_gazebo.yaml`).
+- `arm_id`: `fr3` and `fp3` work; Gazebo rejects the `fer` model of `franka_description` (invalid inertia of `fer_link4`). The RViz simulation works with the three of them.
+- `load_gripper:=false`: the bare last link has almost no inertia, so the launch file limits `damping_ratio.rotation` to 0.1; with the usual 0.7 joint 7 vibrates and shakes the arm.
 
 Test the controller in Gazebo without a camera:
 
@@ -92,9 +136,9 @@ ros2 topic pub -r 50 /cartesian_impedance_twist_controller/cmd_twist geometry_ms
 
 RViz opens with the fixed frame `fr3_link0`: the RViz configuration of `franka_description` uses `base`, a link that does not exist in the Gazebo URDF (its root is `world`), and with it RViz cannot transform anything and does not draw the robot.
 
-Details: `franka_description` hardcodes the controller YAML of the Gazebo plugin in the URDF (`franka_gazebo_bringup/config/franka_gazebo_controllers.yaml`); the launch file replaces it with `controllers_file` in the generated URDF, without modifying `franka_ros2`. The `joint_state_broadcaster` (inside Gazebo) stamps its messages with simulation time; `joint_state_publisher` republishes them on `/joint_states` with the system time, so RViz and TF work without a `/clock` bridge.
+Details: the robot is generated from `franka_gazebo_bringup/urdf/franka_arm.gazebo.xacro` (in Jazzy, `franka_description` no longer contains the ros2_control/Gazebo blocks). That xacro hardcodes the controller YAML of the Gazebo plugin in the URDF (`franka_gazebo_bringup/config/franka_gazebo_controllers.yaml`); the launch file replaces it in the generated URDF with a copy of `controllers_file` adapted to `arm_id`, `load_gripper` and `ee_link`, without modifying `franka_ros2`. The generated URDF and YAML are `/tmp/<arm_id>_teleop_gazebo.{urdf,yaml}`, so run only one Gazebo teleoperation at a time. The `joint_state_broadcaster` (inside Gazebo) stamps its messages with simulation time; `joint_state_publisher` republishes them on `/joint_states` with the system time, so RViz and TF work without a `/clock` bridge.
 
-> If Gazebo prints `Failed to load system plugin [franka_ign_ros2_control-system]` and `libpinocchio_*.so.3.x: cannot open shared object file`, apt upgraded `ros-humble-pinocchio` after `franka_ros2` was built. Rebuild it: `cd ~/franka_ros2_ws && colcon build --symlink-install --packages-above libfranka`. (The same problem also breaks `franka_hardware`, used for the real robot.)
+> If Gazebo prints `Failed to load system plugin [gz_ros2_control-system]` or `libpinocchio_*.so.3.x: cannot open shared object file`, apt upgraded `ros-jazzy-pinocchio` after `franka_ros2` was built. Rebuild it: `cd ~/franka_ros2_ws && colcon build --symlink-install --packages-above libfranka`. (The same problem also breaks `franka_hardware`, used for the real robot.)
 
 ### Real robot
 
@@ -133,6 +177,8 @@ Each gesture has to be **held for 1 s** to trigger (`gesture_hold_time` in `tele
 - **Thumb down (Thumb_Down)** – Stops following until the next thumb up.
 - **Closed fist (Closed_Fist)** – Closes the gripper.
 - **Open palm (Open_Palm)** – Opens the gripper.
+
+Lower the thumb into a relaxed hand: a fist or an open palm that is held for 1 s also moves the gripper.
 
 If the hand leaves the frame the robot stops and holds its position (`HOLD`); when the hand comes back it continues without jumping. The state is published on `/teleop_state` (`DISARMED`, `CLUTCH`, `TRACKING`, `HOLD`) and, in more detail, on `/teleop_status` (`hand_interfaces/TeleopStatus`: state, moving/stopped, held gesture, the action it will trigger and its progress, gripper).
 
@@ -219,13 +265,13 @@ Every 10 s the node prints the frame rate and the processing time. `/cv_image` (
 
 The hand velocity term removes the lag of a pure proportional control; dead bands keep noise from moving the robot. All parameters (gains, scale, axes, workspace box, gripper) are commented in `cv_franka_bridge/config/teleop.yaml`.
 
-On the real robot the gripper uses the `fr3_gripper/grasp` and `fr3_gripper/move` actions of `franka_gripper` (parameter `gripper_namespace`).
+On the real robot the gripper uses the `/franka_gripper/grasp` and `/franka_gripper/move` actions of `franka_gripper` (parameter `gripper_namespace`).
 
 ## First run on the real robot
 
 The controller commands **torque** directly. It has been tested in simulation and in `ros2_control` with simulated hardware, **but not on a physical FR3**; the first time, go step by step and keep the emergency stop at hand:
 
-1. Move the robot to a comfortable posture (for example `ros2 launch franka_bringup move_to_start_example_controller.launch.py robot_ip:=<ip> arm_id:=fr3`) and stop that launch before continuing.
+1. Move the robot to a comfortable posture (for example `ros2 launch franka_bringup example.launch.py controller_names:=move_to_start_example_controller`, with your `robot_ip` in `franka_bringup/config/franka.config.yaml`) and stop that launch before continuing.
 2. Start only the controller: `ros2 launch cv_franka_bridge teleop.launch.py use_fake_hardware:=false robot_ip:=<ip> use_camera:=false use_teleop:=false`. The robot must stay still; push it by hand: it should give way like a spring and come back.
 3. Send a small twist with `ros2 topic pub` (see above, 0.02–0.05 m/s) and check the direction, and that it stops when the command stops.
 4. If it vibrates, lower `damping_ratio.rotation` (or the stiffness). If it follows the reference with too much error, raise the stiffness gradually.
@@ -242,4 +288,3 @@ colcon test --packages-select cartesian_impedance_twist_controller && colcon tes
 ```
 
 The controller tests include a closed-loop dynamic simulation of the FR3 (twist tracking, watchdog, blocked robot, compliance to external forces, joint limits) and a test that loads the plugin in a real `controller_manager` with simulated hardware.
-# franka-realsense-handtracking

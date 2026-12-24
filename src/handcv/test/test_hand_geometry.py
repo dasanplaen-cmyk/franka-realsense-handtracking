@@ -118,6 +118,14 @@ def test_estimator_restarts_after_the_hand_was_lost():
     assert np.allclose(estimator.velocity, 0.0)
 
 
+def test_estimator_restarts_when_the_clock_is_set_back():
+    estimator = HandPositionEstimator()
+    for i in range(10):
+        estimator.update(0.0, 0.0, 0.5, 1000.0 + i / 30.0)
+    position = estimator.update(0.2, 0.0, 0.55, 10.0)
+    assert np.allclose(position, [0.2 * 0.55, 0.0, 0.55])
+
+
 def test_filter_parameters_can_be_changed_on_the_fly():
     estimator = HandPositionEstimator()
     estimator.configure_filters(min_cutoff=2.0, beta=3.0, depth_min_cutoff=0.5)
